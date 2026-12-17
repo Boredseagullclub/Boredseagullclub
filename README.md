@@ -1,4 +1,15 @@
-# Seagull Assets Bridge and Swap
+# Seagull Non Custodial Wallet App
+( XRP - XLM - FLR - XDC - HBAR - RLUSD )
+
+Wallet
+NFT Marketplace
+TCG Marketplace
+Bridge
+Explorer
+Slot Machine
+ATM
+
+
 
 This is the Seagull Asset Pool Bridge System — a multi-pool Layer 2 asset engine with swap functionality, fee retention, and AI integration hooks.
 
