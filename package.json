@@ -7,6 +7,7 @@
   "scripts": {
     "start": "node app.js",
     "dev": "nodemon app.js",
+    "seed-cache": "node seedCache.js",
     "worker": "node services/creditor.js",
     "lint": "eslint .",
     "test": "jest"
@@ -14,12 +15,16 @@
   "dependencies": {
     "@aws-sdk/client-rekognition": "^3.1085.0",
     "@hashgraph/sdk": "^2.81.0",
+    "@img/sharp-linux-x64": "^0.35.5",
     "@simplewebauthn/server": "^13.3.2",
-    "@stellar/stellar-sdk": "^16.0.1",
-    "axios": "^1.18.1",
+    "@socket.io/redis-adapter": "^8.3.0",
+    "@socket.io/redis-emitter": "^5.1.0",
+    "@stellar/stellar-sdk": "^17.4.0",
+    "axios": "^1.20.0",
     "bcrypt": "^6.0.0",
     "bip39": "^3.1.0",
     "bottleneck": "^2.19.5",
+    "bull": "^4.16.5",
     "bullmq": "^5.80.1",
     "cors": "^2.8.6",
     "decimal.js": "^10.6.0",
@@ -29,11 +34,12 @@
     "express": "^4.22.2",
     "express-rate-limit": "^6.11.2",
     "helmet": "^8.2.0",
+    "http-proxy-middleware": "^4.2.0",
     "ioredis": "^5.11.1",
     "jsonwebtoken": "^9.0.3",
     "lru-cache": "^11.5.2",
     "lucide-react": "^1.24.0",
-    "mongoose": "^9.7.4",
+    "mongoose": "^9.10.1",
     "multer": "^2.2.0",
     "node-cron": "^4.6.0",
     "pino": "^10.3.1",
@@ -45,26 +51,36 @@
     "react-is": "^19.2.7",
     "react-router-dom": "^7.18.1",
     "recharts": "^3.9.2",
+    "redis": "^6.2.1",
+    "redlock": "^5.0.0-beta.2",
     "ripple-keypairs": "^3.0.0",
+    "sharp": "^0.35.5",
     "socket.io": "^4.8.3",
     "socket.io-client": "^4.8.3",
-    "stellar-sdk": "^13.3.0",
     "uuid": "^14.0.1",
     "xml2js": "^0.6.2",
     "xrpl": "^5.0.0"
   },
   "devDependencies": {
-    "@vitejs/plugin-react": "^6.0.3",
+    "@vitejs/plugin-react": "^4.7.0",
     "eslint": "^10.7.0",
     "eslint-config-airbnb-base": "^15.0.0",
     "eslint-plugin-import": "^2.32.0",
     "jest": "^30.4.2",
     "nodemon": "^3.1.14",
-    "vite": "^8.1.4",
+    "vite": "^5.4.21",
     "vite-plugin-node-polyfills": "^0.28.0"
   },
   "engines": {
     "node": ">=18.0.0"
   },
-  "private": true
+  "private": true,
+  "allowScripts": {
+    "bcrypt@6.0.0": true,
+    "msgpackr-extract@3.0.4": true,
+    "protobufjs@7.6.5": true,
+    "protobufjs@8.0.0": true,
+    "protobufjs@8.7.2": true,
+    "unrs-resolver@1.12.2": true
+  }
 }

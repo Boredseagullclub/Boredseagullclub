@@ -23,85 +23,75 @@ function getDbSafely() {
     return targetDb;
 }
 
-/** * 🏛️ TASK A: INDEX NATIVE EVM HOLDERS (XDC & Flare)
+/**
+ * 🏛️ TASK A: INDEX NATIVE EVM HOLDERS (XDC & Flare) - Batch Optimized
  */
 async function syncEvmHolders(chainKey, rpcUrl, contractAddress) {
     try {
         const db = getDbSafely();
         const provider = new ethers.JsonRpcProvider(rpcUrl);
         const contract = new ethers.Contract(contractAddress, [
-            "event Transfer(address indexed from, address indexed to, uint256 value)",            
             "function balanceOf(address owner) view returns (uint256)"
         ], provider);
 
-        const filter = contract.filters.Transfer();
-                const latestBlock = await provider.getBlockNumber();
         const uniqueAddresses = new Set();
+        const historicalTxs = await db.collection('iso_messages').find({ chain: chainKey.toUpperCase() }).toArray();
+        historicalTxs.forEach(tx => {
+            if (tx.sender) uniqueAddresses.add(tx.sender);
+            if (tx.receiver) uniqueAddresses.add(tx.receiver);
+            if (tx.debtorAccount) uniqueAddresses.add(tx.debtorAccount);
+            if (tx.creditorAccount) uniqueAddresses.add(tx.creditorAccount);
+        });
 
-        const targetLookback = chainKey.toUpperCase() === 'FLARE' ? 2000000 : 100000;
-        const chunkSize = 1000;
+        const colName = `${chainKey.toLowerCase()}_holders`;
+        let bulkOps = [];
+        let totalSynced = 0;
 
-        let currentMax = latestBlock;
-        let totalScanned = 0;
-
-        while (totalScanned < targetLookback) {
-            let fromBlock = currentMax - chunkSize;
-            if (fromBlock < 0) fromBlock = 0;
-
-            try {
-                const chunkLogs = await contract.queryFilter(filter, fromBlock, currentMax);
-                chunkLogs.forEach(log => {
-                    if (log.args) {
-                        uniqueAddresses.add(log.args.from);
-                        uniqueAddresses.add(log.args.to);
-                    }
-                });
-
-            } catch (rpcErr) {
-                // If a chunk fails, log it and keep moving so the script doesn't crash
-                console.warn(`[INDEXER] Chunk ${fromBlock}-${currentMax} skipped:`, rpcErr.message);
-            }
-
-            currentMax = fromBlock - 1;
-            totalScanned += chunkSize;
-            if (fromBlock === 0) break;
-        }
-
-
-        const bulkOps = [];
         for (const wallet of uniqueAddresses) {
-            if (!wallet || wallet === ethers.ZeroAddress) continue;
+            if (!wallet || wallet === ethers.ZeroAddress || wallet.startsWith('r') || wallet.startsWith('G')) continue;
             try {
-                const rawBal = await contract.balanceOf(wallet);
+                let cleanWallet = wallet;
+                if (cleanWallet.toLowerCase().startsWith('xdc')) {
+                    cleanWallet = '0x' + cleanWallet.slice(3);
+                }
+                const rawBal = await contract.balanceOf(cleanWallet);
                 const cleanBal = parseFloat(ethers.formatEther(rawBal));
 
-                bulkOps.push({
-                    updateOne: {
-                        filter: { walletAddress: wallet.toLowerCase() },                          
-                        update: { $set: { balance: cleanBal, lastUpdated: new Date() } },
-                        upsert: true
-                    }
-                });
+                if (cleanBal > 0) {
+                    bulkOps.push({
+                        updateOne: {
+                            filter: { walletAddress: cleanWallet.toLowerCase() },
+                            update: { $set: { balance: cleanBal, lastUpdated: new Date() } },
+                            upsert: true
+                        }
+                    });
+                }
+
+                // Flush in batches of 500 to protect RAM
+                if (bulkOps.length >= 500) {
+                    await db.collection(colName).bulkWrite(bulkOps);
+                    totalSynced += bulkOps.length;
+                    bulkOps = [];
+                }
             } catch (e) {
-                console.error(`[INDEXER ERROR] Failed fetching balance for wallet ${wallet}:`, e.message);
+                // Skip invalid or non-EVM addresses gracefully
             }
         }
 
+        // Flush remainder
         if (bulkOps.length > 0) {
-            const colName = `${chainKey.toLowerCase()}_holders`;
-            const result = await db.collection(colName).bulkWrite(bulkOps);
-            console.log(`[INDEXER SUCCESS] Synced ${result.upsertedCount + result.modifiedCount} records to ${colName}`);
-        } else {
-            console.log(`[INDEXER info] No recent EVM transfers found for ${chainKey}`);
+            await db.collection(colName).bulkWrite(bulkOps);
+            totalSynced += bulkOps.length;
         }
+
+        console.log(`[INDEXER SUCCESS] Fully Synced ${totalSynced} records to ${colName}`);
     } catch (err) {
-        console.error(`[INDEXER CRITICAL] EVM Sync failed for ${chainKey}:`, err.message);        
+        console.error(`[INDEXER CRITICAL] EVM Sync failed for ${chainKey}:`, err.message);
     }
 }
 
 /**
- * 🏛️ TASK B: INDEX NATIVE XRPL TRUSTLINE HOLDERS (SGC & SGCSH)
- * 🎯 FIXED: Implements an infinite page marker traversal loop to gra[Bb ALL accounts on the ledger
+ * 🏛️ TASK B: INDEX NATIVE XRPL TRUSTLINE HOLDERS - Memory-Safe Batch Stream
  */
 async function syncXrplHolders(ticker, issuerAddress) {
     let client;
@@ -111,9 +101,9 @@ async function syncXrplHolders(ticker, issuerAddress) {
         await client.connect();
 
         let marker = undefined;
-        let allLines = [];
+        const colName = `xrpl_${ticker.toLowerCase()}_holders`;
+        let totalSynced = 0;
 
-        // Loop and exhaust the ledger page streams completely
         do {
             const response = await client.request({
                 command: "account_lines",
@@ -122,30 +112,26 @@ async function syncXrplHolders(ticker, issuerAddress) {
                 marker: marker
             });
 
-            if (response.result && response.result.lines) {
-                allLines.push(...response.result.lines);
+            if (response.result && response.result.lines && response.result.lines.length > 0) {
+                const bulkOps = response.result.lines.map(line => {
+                    const verifiedPositiveBalance = Math.abs(parseFloat(line.balance) * -1);
+                    return {
+                        updateOne: {
+                            filter: { walletAddress: line.account },
+                            update: { $set: { balance: verifiedPositiveBalance, lastUpdated: new Date() } },
+                            upsert: true
+                        }
+                    };
+                });
+
+                // Write immediately per page to prevent memory bloating
+                await db.collection(colName).bulkWrite(bulkOps);
+                totalSynced += bulkOps.length;
             }
             marker = response.result.marker;
         } while (marker);
 
-        console.log(`[INDEXER INFO] Retrieved total of ${allLines.length} live trustline structures for ${ticker}`);
-
-        const bulkOps = allLines.map(line => {
-            const verifiedPositiveBalance = Math.abs(parseFloat(line.balance) * -1);
-            return {
-                updateOne: {
-                    filter: { walletAddress: line.account },
-                    update: { $set: { balance: verifiedPositiveBalance, lastUpdated: new Date() } },
-                    upsert: true
-                }
-            };
-        });
-
-        if (bulkOps.length > 0) {
-            const colName = `xrpl_${ticker.toLowerCase()}_holders`;
-            const result = await db.collection(colName).bulkWrite(bulkOps);
-            console.log(`[INDEXER SUCCESS] Fully Synced ${result.upsertedCount + result.modifiedCount} complete trustlines into ${colName}`);
-        }
+        console.log(`[INDEXER SUCCESS] Fully Synced ${totalSynced} trustlines into ${colName}`);
     } catch (err) {
         console.error(`[INDEXER CRITICAL] XRPL sync failed for ${ticker}:`, err.message);
     } finally {
@@ -154,14 +140,14 @@ async function syncXrplHolders(ticker, issuerAddress) {
 }
 
 /**
- * 🏛️ TASK C: INDEX NATIVE STELLAR CASH HOLDERS (Only SGCSH)
- * 🎯 FIXED: Navigates Horizon's cursor pagination to harvest thousands of addresses
+ * 🏛️ TASK C: INDEX NATIVE STELLAR CASH HOLDERS - Cursor Paging with Instant Writes
  */
 async function syncStellarCash(issuerAddress) {
     try {
         const db = getDbSafely();
         let url = `https://horizon.stellar.org/accounts?asset=SGCSH%3A${issuerAddress}&limit=200`;
-        let bulkOps = [];
+        const colName = 'stellar_sgcsh_holders';
+        let totalSynced = 0;
 
         while (url) {
             const res = await fetch(url);
@@ -171,40 +157,41 @@ async function syncStellarCash(issuerAddress) {
 
             if (accounts.length === 0) break;
 
+            const bulkOps = [];
             accounts.forEach(acc => {
                 const targetBal = acc.balances.find(b => String(b.asset_code).toUpperCase() === 'SGCSH' && b.asset_issuer === issuerAddress);
                 bulkOps.push({
                     updateOne: {
-                        filter: { walletAddress: acc.account_id },                                
+                        filter: { walletAddress: acc.account_id },
                         update: { $set: { balance: targetBal ? parseFloat(targetBal.balance) : 0, lastUpdated: new Date() } },
                         upsert: true
                     }
                 });
             });
 
-            // Point to the next data cursor string if it exists
+            if (bulkOps.length > 0) {
+                await db.collection(colName).bulkWrite(bulkOps);
+                totalSynced += bulkOps.length;
+            }
+
             url = data._links?.next?.href || null;
         }
 
-        if (bulkOps.length > 0) {
-            const result = await db.collection('stellar_sgcsh_holders').bulkWrite(bulkOps);       
-            console.log(`[INDEXER SUCCESS] Synced ${bulkOps.length} global records to stellar_sgcsh_holders`);
-        }
+        console.log(`[INDEXER SUCCESS] Synced ${totalSynced} global records to ${colName}`);
     } catch (err) {
-        console.error(`[INDEXER CRITICAL] Stellar snapshot failed:`, err.message);                
+        console.error(`[INDEXER CRITICAL] Stellar snapshot failed:`, err.message);
     }
 }
 
-
 /**
- * 🏛️ TASK D: INDEX NATIVE HEDERA CASH HOLDERS (Only SGCSH)
- * 🎯 FIXED: Iterates across the Hedera Mirror next link array boundaries to secure every single balance
+ * 🏛️ TASK D: INDEX NATIVE HEDERA CASH HOLDERS - Chunked Batch Writes
  */
 async function syncHederaCash(tokenId) {
     try {
         const db = getDbSafely();
         let url = `https://mainnet.mirrornode.hedera.com/api/v1/tokens/${tokenId}/balances?limit=100&order=desc`;
-        let bulkOps = [];
+        const colName = 'hedera_sgcsh_holders';
+        let totalSynced = 0;
 
         while (url) {
             const res = await fetch(url);
@@ -214,36 +201,36 @@ async function syncHederaCash(tokenId) {
 
             if (holderList.length === 0) break;
 
-            holderList.forEach(item => {
-                bulkOps.push({
-                    updateOne: {
-                        filter: { walletAddress: item.account },
-                        update: { $set: { balance: parseFloat(item.balance) / 1000000, lastUpdated: new Date() } },
-                        upsert: true
-                    }
-                });
-            });
+            const bulkOps = holderList.map(item => ({
+                updateOne: {
+                    filter: { walletAddress: item.account },
+                    update: { $set: { balance: parseFloat(item.balance) / 1000000, lastUpdated: new Date() } },
+                    upsert: true
+                }
+            }));
+
+            if (bulkOps.length > 0) {
+                await db.collection(colName).bulkWrite(bulkOps);
+                totalSynced += bulkOps.length;
+            }
 
             url = data.links?.next ? `https://mainnet.mirrornode.hedera.com${data.links.next}` : null;
         }
 
-        if (bulkOps.length > 0) {
-            const result = await db.collection('hedera_sgcsh_holders').bulkWrite(bulkOps);        
-            console.log(`[INDEXER SUCCESS] Synced ${bulkOps.length} comprehensive records to hedera_sgcsh_holders`);
-        }
+        console.log(`[INDEXER SUCCESS] Synced ${totalSynced} comprehensive records to ${colName}`);
     } catch (err) {
-        console.error(`[INDEXER CRITICAL] Hedera snapshot failed:`, err.message);                 
+        console.error(`[INDEXER CRITICAL] Hedera snapshot failed:`, err.message);
     }
 }
 
 async function triggerGlobalEcosystemSync() {
-    console.log(`[${new Date().toISOString()}] 🚀 Initiating Strict Multi-Chain Holder Sync...`); 
+    console.log(`[${new Date().toISOString()}] 🚀 Initiating Strict Multi-Chain Holder Sync...`);
     try {
         getDbSafely();
 
         // 1. SeagullCoin Track (SGC)
-        await syncEvmHolders('XDC', 'https://erpc.xinfin.network', REGS.XDC_SGC);
-        await syncEvmHolders('FLARE', 'https://rpc.ankr.com/flare', REGS.FLR_SGC);
+        await syncEvmHolders('XDC', 'https://erpc.xdcrpc.com/', REGS.XDC_SGC);
+        await syncEvmHolders('FLARE', 'https://flare-api.flare.network/ext/C/rpc', REGS.FLR_SGC);
         await syncXrplHolders('SGC', REGS.XRPL_SGC);
 
         // 2. SeagullCash Track (SGCSH)
@@ -251,7 +238,7 @@ async function triggerGlobalEcosystemSync() {
         await syncStellarCash(REGS.STELLAR_SGCSH);
         await syncHederaCash(REGS.HEDERA_SGCSH);
 
-        console.log(`[${new Date().toISOString()}] 🏁 All sync operational loops executed.`);     
+        console.log(`[${new Date().toISOString()}] 🏁 All sync operational loops executed.`);
     } catch (dbErr) {
         console.error("[INDEXER ABORTED] Database driver state unready:", dbErr.message);
     }

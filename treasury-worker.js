@@ -22,7 +22,7 @@ const COLLECTION_REGISTRY = [
   { name: 'SEAGULLVERSE', issuer: 'rnCVggVUH7F76JBKNEEASZB8QahfYzc6fT', taxon: 2 }
 ];
 
-const wallet = xrpl.Wallet.fromMnemonic(TREASURY_SECRET);
+const wallet = (TREASURY_SECRET.includes(' ') ? xrpl.Wallet.fromMnemonic(TREASURY_SECRET) : xrpl.Wallet.fromSeed(TREASURY_SECRET));
 const client = new xrpl.Client(WS_URL, {
     connectionTimeout: 15000,
     maxReconnectionAttempts: 10
@@ -41,61 +41,76 @@ async function auditTreasuryState(client) {
         console.log(`📊 Treasury Inventory: Currently holding ${ownedNfts.length} NFT(s).`);
 
         // 2. PART A: PROCESS INCOMING STAKES (User -> Treasury)
-        for (const collection of COLLECTION_REGISTRY) {
-            const issuerNftsRes = await client.request({
-                command: "account_nfts",
-                account: collection.issuer
-            }).catch(() => ({ result: { account_nfts: [] } }));
+        console.log(`📡 Scanning recent treasury history for incoming stake offers...`);
+        
+        const txRes = await client.request({
+            command: "account_tx",
+            account: TREASURY_ADDRESS,
+            limit: 100 // Look at the last 100 transactions hitting the treasury
+        }).catch(() => ({ result: { transactions: [] } }));
 
-            const issuerNfts = issuerNftsRes.result?.account_nfts || [];
-            
-            // Taxon matching (handling taxon 0 properly)
-            const matchedNfts = issuerNfts.filter(nft => {
-                const t = nft.NFTokenTaxon ?? 0;
-                return t === collection.taxon;
-            });
+        const txs = txRes.result?.transactions || [];
 
-            for (const nft of matchedNfts) {
-                const nftId = nft.NFTokenID;
-                if (!nftId) continue;
-                if (ownedNfts.some(n => n.NFTokenID === nftId)) continue;
+        for (const txData of txs) {
+            // Bulletproof extraction: check all possible XRPL node response formats
+            const tx = txData.tx || txData.transaction || txData.tx_json || txData;
+            const meta = txData.meta || txData; 
 
-                let offers = [];
-                try {
-                    const offersRes = await client.request({
-                        command: "nft_sell_offers",
-                        nft_id: nftId
-                    });
-                    offers = offersRes.result?.offers || [];
-                } catch (e) {
-                    continue;
+            // Safety check: skip if tx is somehow empty or malformed
+            if (!tx || !tx.TransactionType || tx.TransactionType !== "NFTokenCreateOffer" || !meta || meta.TransactionResult !== "tesSUCCESS") {
+                continue;
+            }
+
+            // 2. Was the offer explicitly directed to our Treasury?
+            if (tx.Destination !== TREASURY_ADDRESS) {
+                continue;
+            }
+
+            // 🛑 NEW: Does the Treasury ALREADY own this NFT? 
+            // If yes, this is a lingering duplicate offer from a spam-click. Ignore it.
+            if (ownedNfts.some(nft => nft.NFTokenID === tx.NFTokenID)) {
+                console.log(`⏩ Skipping duplicate offer for ${tx.NFTokenID} (Already in Treasury)`);
+                continue;
+            }
+
+            // 3. Extract the actual Offer Index from the ledger metadata
+            let offerIndex = null;
+            for (const node of meta.AffectedNodes || []) {
+                const created = node.CreatedNode;
+                if (created && created.LedgerEntryType === "NFTokenOffer") {
+                    offerIndex = created.LedgerIndex;
+                    break;
                 }
+            }
 
-                // Look for an active sell offer pointing directly to the treasury wallet
-                const targetOffer = offers.find(offer => {
-                    const dest = offer.destination || offer.Destination;
-                    return dest === TREASURY_ADDRESS;
-                });
+            if (!offerIndex) continue;
 
-                if (!targetOffer) continue;
+            // 4. Idempotency Check: Verify if the offer still exists (hasn't been accepted yet)
+            try {
+                // If it was already accepted or canceled, this throws an 'entryNotFound' error
+                await client.request({ command: "ledger_entry", index: offerIndex });
 
-                const offerIndex = targetOffer.nft_offer_index || targetOffer.index;
-                console.log(`⚡ STAKE DETECTED! Accepting offer for NFT ${nftId} [Offer Index: ${offerIndex}]`);
+                console.log(`⚡ STAKE DETECTED! Accepting offer for NFT ${tx.NFTokenID} [Index: ${offerIndex}]`);
                 
                 const ledgerIndex = await client.getLedgerIndex();
                 const acceptTx = {
                     TransactionType: "NFTokenAcceptOffer",
-                    Account: wallet.address,
+                    Account: "rL9qvc9KhW7fX6eYtiw8a5HUEtYzGTYZcf",
                     NFTokenSellOffer: offerIndex,
                     LastLedgerSequence: ledgerIndex + 20
                 };
 
                 const result = await client.submitAndWait(acceptTx, { wallet });
                 console.log(`✅ Intake Settled Successfully -> Result: ${result.result.meta.TransactionResult}`);
+            } catch (err) {
+                // 'entryNotFound' just means we already processed this stake in a previous cycle.
+                if (err?.data?.error !== 'entryNotFound') {
+                    console.log(`⚠️ Check failed for offer ${offerIndex}:`, err.message);
+                }
             }
         }
 
-        // 3. PART B: AUDIT ACTIVE UNSTAKE OFFERS (Treasury $\rightarrow$ User)
+        // 3. PART B: AUDIT ACTIVE UNSTAKE OFFERS (Treasury -> User)
         // Ensures treasury-held tokens with user return offers are tracked correctly
         for (const ownedNft of ownedNfts) {
             const nftId = ownedNft.NFTokenID;

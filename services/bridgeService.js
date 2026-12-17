@@ -1,31 +1,22 @@
 const { ethers } = require('ethers');
 const { generateSwiftXml } = require('../utils/isoHelpers');
 
-
 // 🦅 THE SOVEREIGN OVERRIDE: Kills ENS, Checksums, and 0xxdc Double-Headers
 ethers.resolveAddress = (target) => {
     if (typeof target === 'string') {
-        // 1. Lowercase and trim to kill checksum sensitivity
         let clean = target.toLowerCase().trim();
-
-        // 2. The "Double-Header" fix: if it starts with 0xxdc, strip it down to 0x
         if (clean.startsWith('0xxdc')) {
             clean = clean.replace('0xxdc', '0x');
-        }
-        // 3. Standardize regular xdc prefix to 0x for Ethers v6
-        else if (clean.startsWith('xdc')) {
+        } else if (clean.startsWith('xdc')) {
             clean = clean.replace('xdc', '0x');
         }
-
-        // 4. Ensure it always has exactly one 0x
         if (!clean.startsWith('0x')) clean = `0x${clean}`;
-
         return clean;
     }
     return target;
 };
 
-const path = require('path'); // 🦅 Keep this - it's already here
+const path = require('path');
 const xrpl = require('xrpl');
 const { Client: XrplClient, xrpToDrops, Wallet } = require('xrpl');
 const crypto = require('crypto');
@@ -39,29 +30,72 @@ const {
 const Decimal = require('decimal.js');
 const { Builder } = require('xml2js');
 
-// 🦅 THE FIX: One clean line to reach the root .env
 require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
+// --- HOURLY CIRCUIT BREAKER & DISCORD ALERTS ---
+const HOURLY_CAPS = {
+  XRP: 500,
+  XLM: 2000,
+  HBAR: 5000,
+  FLR: 10000,
+  XDC: 10000,
+  RLUSD: 500,
+  SEAGULLCASH: 100000,
+  SEAGULLCOIN: 100000,
+  DEFAULT: 1000
+};
+const payoutWindow = [];
+
+async function sendDiscordAlert(title, description, color = 0x00ff88) {
+  const url = process.env.DISCORD_BRIDGE_WEBHOOK_URL || process.env.DISCORD_WEBHOOK_URL;
+  if (!url) return;
+  try {
+    await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        embeds: [{ title, description, color, timestamp: new Date().toISOString() }]
+      })
+    });
+  } catch (err) {
+    console.error('[BRIDGE-DISCORD] Alert failed:', err.message);
+  }
+}
+
+async function enforceCircuitBreaker(symbol, amountDecimal, chainUpper, walletAddress) {
+  const now = Date.now();
+  const oneHourAgo = now - 3600000;
+  while (payoutWindow.length && payoutWindow[0].ts < oneHourAgo) payoutWindow.shift();
+
+  const spentLastHour = payoutWindow
+    .filter(p => p.symbol === symbol)
+    .reduce((acc, p) => acc.plus(p.amount), new Decimal(0));
+
+  const cap = new Decimal(HOURLY_CAPS[symbol] ?? HOURLY_CAPS.DEFAULT);
+  const projected = spentLastHour.plus(amountDecimal);
+
+  if (projected.gt(cap)) {
+    const msg = `🚨 **BRIDGE CIRCUIT BREAKER TRIPPED**\nChain: \`${chainUpper}\`\nToken: \`${symbol}\`\nAttempted: \`${amountDecimal.toFixed(6)}\`\n1h Total Would Be: \`${projected.toFixed(6)}\` (Cap: \`${cap.toString()}\`)\nTarget: \`${walletAddress}\``;
+    await sendDiscordAlert('Bridge Payout Blocked', msg, 0xff0000);
+    throw new Error(`Circuit breaker tripped for ${symbol}: ${projected.toFixed(6)} > ${cap}`);
+  }
+  payoutWindow.push({ ts: now, symbol, amount: amountDecimal });
+}
 
 
 function generatePacs008(txHash, receiver, amount, symbol, chain) {
   const builder = new Builder();
-
-  // 🦅 UNIVERSAL NORMALIZE
   const safeChain = String(chain || "HBAR").toUpperCase();
   const safeSymbol = String(symbol || "SEAGULLCASH").toUpperCase();
   const safeAmount = String(amount || "0");
   const rawReceiver = String(receiver || "").trim();
 
-  // 🦅 SMART ADDRESS CLEANER
   let safeReceiver;
   if (safeChain === 'HBAR') {
-      safeReceiver = rawReceiver.replace(/[^\d.]/g, ''); // 0.0.123
+      safeReceiver = rawReceiver.replace(/[^\d.]/g, '');
   } else if (safeChain === 'XDC') {
-      // 🦅 XDC FIX: Keep the 'xdc' prefix but strip illegal XML junk
       safeReceiver = rawReceiver.replace(/^0x/, 'xdc').replace(/[<>&"']/g, '');
   } else {
-      // XRPL (r...), Stellar (G...), ETH (0x...)
       safeReceiver = rawReceiver.replace(/[<>&"']/g, '');
   }
 
@@ -83,7 +117,7 @@ function generatePacs008(txHash, receiver, amount, symbol, chain) {
               Nm: "End User",
               PstlAdr: { AdrLine: safeReceiver }
           },
-                    SplmtryData: { Envlp: { TxHash: String(txHash), Chain: safeChain } }
+          SplmtryData: { Envlp: { TxHash: String(txHash), Chain: safeChain } }
         }
       }
     }
@@ -91,10 +125,8 @@ function generatePacs008(txHash, receiver, amount, symbol, chain) {
   return builder.buildObject(msg);
 }
 
-
-// 🦅 THE CLEAN START: Matches the Orchestrator's 4 variables
+// 🦅 THE CLEAN START: Strict Symbol Handling without Overrides
 async function settleOnChain(walletAddress, amount, symbol, chain) {
-  // 🦅 1. DATA UNPACKER
   const isObj = typeof walletAddress === 'object';
 
   const finalAddr = isObj ? (walletAddress.toAddress || walletAddress.targetAddr || walletAddress.userWallet || walletAddress.destination) : walletAddress;
@@ -105,109 +137,104 @@ async function settleOnChain(walletAddress, amount, symbol, chain) {
   const selectedChain = String(finalChain || "FLARE").toUpperCase();
   const selectedSymbol = String(finalSym || "SEAGULLCASH").toUpperCase();
 
-  // 🦅 SMART TARGET: Only force 0x for Flare/Ethereum/XDC. Leave XLM/XRP/HBAR alone.
   const ethChains = ['FLARE', 'XDC', 'ETH', 'BASE', 'POLY'];
-
-
-    // 🦅 SMART TARGET: Only force 0x for Flare/Ethereum/XDC. Leave XLM/XRP/HBAR alone.
-   // 🦅 FORCE STRING: This stops the 'replace' crash dead
   const safeAddr = String(finalAddr || "").trim();
 
   const target = ethChains.includes(selectedChain)
                  ? (safeAddr.startsWith('0x') ? safeAddr : `0x${safeAddr}`)
                  : safeAddr.replace(/^0x/, '');
 
- console.log(`🧪 BRIDGE_RECEIVE_DEBUG: Symbol received is [${symbol}]`);
+  console.log(`🧪 BRIDGE_RECEIVE_DEBUG: Symbol received is [${symbol}]`);
 
-
-  // 🦅 2. THE DECIMAL MAP (The Alignment Engine)
   const decimalMap = { 'XRPL': 6, 'HBAR': 6, 'XLM': 7, 'XDC': 18, 'FLARE': 18 };
   const destDecimals = decimalMap[selectedChain] || 18;
 
-    // 🦅 3. THE MATH (Ratio Engine + Scaling)
-  // We start with the raw input amount
   let rawDecimalAmount = new Decimal(String(typeof finalAmt === 'object' ? finalAmt.amount : (finalAmt || "0")));
 
-  // We check for 'isConversion' or 'convert' fields in the record
-  const isConversion = (walletAddress.isConversion === true || walletAddress.convert === true);
-
- // What the user has in their account vs. what we are settling on the target chain
-  const sourceSym = String(walletAddress.sourceSymbol || selectedSymbol).toUpperCase();
+  const isConversion = isObj && (walletAddress.isConversion === true || walletAddress.convert === true);
+  const sourceSym = String(isObj && (walletAddress.sourceSymbol || walletAddress.fromSymbol) ? (walletAddress.sourceSymbol || walletAddress.fromSymbol) : selectedSymbol).toUpperCase();
   const targetSym = selectedSymbol.toUpperCase();
+  const sghPrice = isObj && walletAddress.livePrice ? walletAddress.livePrice : 0.000000073;
 
-  if (sourceSym === 'SEAGULLCOIN' && targetSym === 'SEAGULLCASH') {
-      // 🦅 DEVALUATION/SPLIT: 1 Coin becomes 1000 Cash
+  // 🦅 STRICT PARITY & CONVERSION MAPPING
+  if (sourceSym === 'RLUSD' && targetSym === 'SEAGULLCASH') {
+      rawDecimalAmount = rawDecimalAmount.div(sghPrice);
+      console.log(`⚖️  RLUSD -> SEAGULLCASH PARITY: Converted $${rawDecimalAmount} USD to SGH tokens`);
+  } else if (sourceSym === 'SEAGULLCASH' && targetSym === 'RLUSD') {
+      rawDecimalAmount = rawDecimalAmount.times(sghPrice);
+      console.log(`⚖️  SEAGULLCASH -> RLUSD PARITY: Converted SGH tokens to $${rawDecimalAmount} RLUSD`);
+  } else if (sourceSym === 'SEAGULLCOIN' && targetSym === 'SEAGULLCASH') {
       rawDecimalAmount = rawDecimalAmount.times(1000);
       console.log(`⚖️  GLOBAL SWAP: 1 Coin -> 1000 Cash applied for ${selectedChain}`);
   } else if (sourceSym === 'SEAGULLCASH' && targetSym === 'SEAGULLCOIN') {
-      // 🦅 CONSOLIDATION: 1000 Cash becomes 1 Coin
       rawDecimalAmount = rawDecimalAmount.div(1000);
       console.log(`⚖️  GLOBAL CONVERSION: 1000 Cash -> 1 Coin applied for ${selectedChain}`);
   } else {
-      console.log(`🚀 GLOBAL DIRECT: 1:1 Transfer for ${targetSym} on ${selectedChain}`);
+      console.log(`🚀 GLOBAL DIRECT: ${sourceSym} -> ${targetSym} Transfer on ${selectedChain}`);
   }
 
-  // Calculate 0.4% Bridge Tax AFTER the ratio adjustment
   const amountAfterFee = rawDecimalAmount.minus(rawDecimalAmount.times(0.004));
-
-  // humanAmount: What goes in the ISO 20022 XML (e.g., 0.00996)
   const humanAmount = amountAfterFee.toFixed(6);
-
-  // onChainAmount: The "Integer" sent to the Ledger (e.g., 996000000000000)
   const onChainAmount = amountAfterFee.times(new Decimal(10).pow(destDecimals)).toFixed(0);
 
   let txHash;
   console.log(`🚀 Bridge Ignited: [${selectedChain}] Sending ${humanAmount} ${selectedSymbol} to ${target}`);
 
-
-
+//  await enforceCircuitBreaker(selectedSymbol, amountAfterFee, selectedChain, target);
+  try {
   switch (selectedChain) {
+    case 'XRP':
+    case 'XRPL': {
+      const xrpTarget = (isObj && (walletAddress.targetAddr || walletAddress.destinationAddress || walletAddress.destination)) || target;
+            const BRIDGE_NODES = [
+        process.env.XRPL_BRIDGE_RPC,
+        'wss://s1.ripple.com',
+        'wss://s2.ripple.com',
+        'wss://xrpl.ws',
+      ].filter(Boolean);
 
-case 'XRP':
-        case 'XRPL': {
-            // 🦅 1. DIRECT ADDRESS RECOVERY
-            const xrpTarget = (walletAddress.targetAddr || walletAddress.destinationAddress || walletAddress.destination || target);
-            const xClient = new xrpl.Client('wss://xrplcluster.com');
-           await xClient.connect();
-
-
-      // 🦅 THE FOUNDATION: Define symbol first so math works later
-      const currentSymbol = String(selectedSymbol || "").toUpperCase().trim();
-
-      const rawSecret = (process.env.BRIDGE_XRPL_SECRET || "").trim();
-      const words = String(rawSecret || "").replace(/['"]/g, '').split(/\s+/);
-      const cleanSecret = words.join(' ');
-      // Stop the crash before it happens
-      if (!rawSecret) {
-          throw new Error("❌ BRIDGE_XRPL_SECRET is missing from .env! Ensure you are running from the project root.");
+      let xClient;
+      for (const url of BRIDGE_NODES) {
+        try {
+          xClient = new xrpl.Client(url, { connectionTimeout: 10000 });
+          await xClient.connect();
+          console.log(`✅ Connected to XRPL Bridge RPC: ${url}`);
+          break;
+        } catch (err) {
+          console.warn(`⚠️ Bridge RPC failed (${url}):`, err.message);
+        }
+      }
+      if (!xClient || !xClient.isConnected()) {
+        throw new Error('❌ All XRPL bridge RPC nodes failed to connect');
       }
 
 
+      const currentSymbol = String(selectedSymbol || "").toUpperCase().trim();
+      const rawSecret = (process.env.BRIDGE_XRPL_SECRET || "").trim();
+      const words = String(rawSecret || "").replace(/['"]/g, '').split(/\s+/);
+      const cleanSecret = words.join(' ');
+
+      if (!rawSecret) {
+          throw new Error("❌ BRIDGE_XRPL_SECRET is missing from .env!");
+      }
+
       let xWallet;
-
-
       if (words.length < 12) {
           try {
-              xWallet = xrpl.Wallet.fromSeed(cleanSecret); // 🦅 Remove 'const' here
+              xWallet = xrpl.Wallet.fromSeed(cleanSecret);
               console.log(`🦅 XRPL SENDER ACTIVE (SEED): ${xWallet.address}`);
-                    } catch (e) {
+          } catch (e) {
               throw new Error(`Invalid XRPL Secret: Found ${words.length} words...`);
-          } // <--- This closes the CATCH
-      } else { // <--- This closes the IF and starts the ELSE
+          }
+      } else {
           xWallet = xrpl.Wallet.fromMnemonic(cleanSecret);
           console.log(`🦅 XRPL SENDER ACTIVE (MNEMONIC): ${xWallet.address}`);
       }
 
-
-      // 🦅 PASTE THE FIX HERE (Right before 2. GENERATE THE ISO XML)
       const cleanTarget = String(xrpTarget || target).trim();
       console.log(`🔍 DEBUG: Validating Destination: [${cleanTarget}]`);
 
-      // ⚖️ 2. THE 1000:1 MATH (The only thing that matters)
-      const isConversion = (typeof walletAddress === 'object' && walletAddress.isConversion === true);
-
       let finalMathAmount = humanAmount;
-
       if (currentSymbol === 'SEAGULLCOIN' && isConversion) {
           finalMathAmount = Number(humanAmount) / 1000;
           console.log(`⚖️  CONVERSION MODE: 1000 Cash -> 1 Coin applied.`);
@@ -215,29 +242,19 @@ case 'XRP':
           console.log(`🚀 DIRECT MODE: 1:1 Transfer for ${currentSymbol}`);
       }
 
-
-
-            // 2. GENERATE THE ISO XML (Using humanAmount for readability)
       const isoXml = generateSwiftXml({
-        txHash: `SGC-TX-${Date.now()}`, // Temporary hash for bridge session
+        txHash: `SGC-TX-${Date.now()}`,
         amount: humanAmount,
         currency: selectedSymbol,
         endToEndId: Math.random().toString(36).substring(2).toUpperCase(),
-        sender: 'XLM',   // Or map dynamically based on your session configuration
-        receiver: 'XRPL' // Or map dynamically based on your session configuration
+        sender: sourceSym,
+        receiver: 'XRPL'
       });
 
-      const isoHex = Buffer.from(isoXml).toString('hex').toUpperCase();
-
-
-
-
-          // 3. DYNAMIC ISSUER & HEX SELECTION
-      // 🦅 Define the specific HEX codes for the Ledger
       const HEX_CASH = '53656167756C6C43617368000000000000000000';
       const HEX_COIN = '53656167756C6C436F696E000000000000000000';
+      const HEX_RLUSD = '524C555344000000000000000000000000000000';
 
-      // 🦅 Explicitly set Issuer based on the name
       let issuerAddress = '';
       let selectedHex = '';
 
@@ -247,46 +264,40 @@ case 'XRP':
       } else if (currentSymbol === 'SEAGULLCOIN') {
           issuerAddress = 'rnqiA8vuNriU9pqD1ZDGFH8ajQBL25Wkno';
           selectedHex = HEX_COIN;
+      } else if (currentSymbol === 'RLUSD') {
+          issuerAddress = 'rMxCKbEDwqr76QuheSUMdEGf4B9xJ8m5De';
+          selectedHex = HEX_RLUSD;
       }
 
-  // 🦅 THE LOG FIX: This makes the HEX show up on your screen
       const displayAsset = (currentSymbol === 'XRP') ? 'XRP' : `${currentSymbol} (${selectedHex.substring(0,8)}...)`;
       console.log(`🚀 Bridge Ignited: [XRPL] Sending ${humanAmount} ${displayAsset} to ${cleanTarget}`);
 
-      // 🦅 SAFETY CHECK: If no asset was matched, stop the engine before it crashes
       if (currentSymbol !== 'XRP' && (!issuerAddress || !selectedHex)) {
-          throw new Error(`Unsupported Asset: ${currentSymbol}. Bridge only supports XRP, SEAGULLCASH, or SEAGULLCOIN.`);
+          throw new Error(`Unsupported Asset: ${currentSymbol}. Bridge only supports XRP, SEAGULLCASH, SEAGULLCOIN, or RLUSD.`);
       }
 
- // 4. TRANSACTION PREPARATION
       const txJSON = {
         TransactionType: "Payment",
         Account: xWallet.address,
-        Destination: cleanTarget, // 🦅 Force string and trim again right here
+        Destination: cleanTarget,
         Amount: (currentSymbol === "XRP")
           ? xrpl.xrpToDrops(finalMathAmount)
           : {
-              currency: selectedHex, // 🦅 Now using the explicitly chosen HEX
-              issuer: issuerAddress, // 🦅 Now using the explicitly chosen Issuer
+              currency: selectedHex,
+              issuer: issuerAddress,
               value: String(finalMathAmount)
             },
-
-               Memos: [
+        Memos: [
           {
             Memo: {
               MemoType: Buffer.from("ISO20022_HASH").toString('hex').toUpperCase(),
               MemoFormat: Buffer.from("text/plain").toString('hex').toUpperCase(),
-              MemoData: require('crypto').createHash('sha256').update(isoXml).digest('hex').toUpperCase() // 🚀 Always exactly 64 hex characters
+              MemoData: require('crypto').createHash('sha256').update(isoXml).digest('hex').toUpperCase()
             }
           }
         ]
-
       };
 
-console.log(`📡 FINAL BROADCAST CHECK - Destination: "${txJSON.Destination}" (Length: ${txJSON.Destination.length})`);
-
-
-          // 🦅 THE CLEAN EXECUTION (No duplicates!)
       const prepared = await xClient.autofill(txJSON);
       const signed = xWallet.sign(prepared);
       const result = await xClient.submitAndWait(signed.tx_blob);
@@ -299,72 +310,105 @@ console.log(`📡 FINAL BROADCAST CHECK - Destination: "${txJSON.Destination}" (
       console.log(`✅ SUCCESS! ISO Message Anchored. Hash: ${txHash}`);
       await xClient.disconnect();
       break;
-     }
-          case 'XDC': {
-    // 🦅 1. AUTH & CONTRACT (No provider attached to wallet yet)
-    const sglcnContractAddr = "0xd38109F587bd0326CAd60a18CF3C1ECD546809a6";
-    const xdcPkRaw = process.env.XDC_PRIVATE_KEY || process.env.XDC_PRIVATE_KEY_MAIN;
-    const finalPk = xdcPkRaw.startsWith('0x') ? xdcPkRaw : `0x${xdcPkRaw}`;
-    
-    // Provider is ONLY used for data fetching, not attached to the wallet
-    const provider = new ethers.JsonRpcProvider(process.env.XDC_RPC_URL, { name: 'xdc', chainId: 50 }, { staticNetwork: true });
-    const wallet = new ethers.Wallet(finalPk); // 👈 OFFLINE WALLET
+    }
+    case 'XDC': {
+      const sglcnContractAddr = "0xd38109F587bd0326CAd60a18CF3C1ECD546809a6";
+      const xdcPkRaw = process.env.XDC_PRIVATE_KEY || process.env.XDC_PRIVATE_KEY_MAIN;
+      const finalPk = xdcPkRaw.startsWith('0x') ? xdcPkRaw : `0x${xdcPkRaw}`;
 
-    // 🦅 2. TARGET NORMALIZING
-    const cleanHex = target.toLowerCase().trim().replace(/^0x|^xdc/, '');
-    const finalDestination = ethers.getAddress(`0x${cleanHex}`); // Checksum it!
-    const checksummedContract = ethers.getAddress(sglcnContractAddr);
+      const xdcRpcs = [
+          'https://rpc.ankr.com/xdc',
+          'https://xdc.drpc.org',
+          'https://rpc.primenumbers.xyz',
+          'https://rpc.xdc.network'
+        ].filter((v, i, a) => v && a.indexOf(v) === i);
 
-    // 🦅 3. MANUAL DATA ENCODING
-    const iface = new ethers.Interface(["function transfer(address to, uint256 amount)"]);
-    const data = iface.encodeFunctionData("transfer", [finalDestination, onChainAmount]);
+        const wallet = new ethers.Wallet(finalPk);
+        const cleanHex = target.toLowerCase().trim().replace(/^0x|^xdc/, '');
+        const finalDestination = ethers.getAddress(`0x${cleanHex}`);
+        const checksummedContract = ethers.getAddress(sglcnContractAddr);
 
-    // 🦅 4. THE HARD-CODED DRAFT (Matches your Flare style)
-    const tx = {
-        to: checksummedContract,
-        data: data,
-        value: 0,
-        gasLimit: 150000, // XDC needs a bit more for contract calls
-        gasPrice: (await provider.getFeeData()).gasPrice,
-        nonce: await provider.getTransactionCount(wallet.address),
-        chainId: 50,
-        type: 0
-    };
+        const iface = new ethers.Interface(["function transferFrom(address from, address to, uint256 amount)"]);
+        const data = iface.encodeFunctionData("transferFrom", [ethers.getAddress("0x3b51f488f729e5cfa566990fd7f069f364b6984d"), finalDestination, onChainAmount]);
 
-    console.log(`🚀 XDC BYPASS: Signing offline to prevent RPC exhaustion...`);
+        const prevLock = global.__xdcTxLock || Promise.resolve();
+        let releaseLock;
+        global.__xdcTxLock = new Promise(resolve => { releaseLock = resolve; });
+        await prevLock;
 
-    // 🦅 5. SIGN & PUSH (The Silent Kill)
-    const signedTx = await wallet.signTransaction(tx);
-    const response = await provider.broadcastTransaction(signedTx);
+        try {
+          global.__xdcLastNonce = global.__xdcLastNonce ?? -1;
+          let lastErr;
+          for (const rpcUrl of xdcRpcs) {
+            try {
+              const fetchReq = new ethers.FetchRequest(rpcUrl);
+              fetchReq.timeout = 10000;
+              fetchReq.setHeader('User-Agent', 'curl/8.5.0');
+              fetchReq.setHeader('Accept', '*/*');
+              const provider = new ethers.JsonRpcProvider(fetchReq, { name: 'xdc', chainId: 50 }, { staticNetwork: true, batchMaxCount: 1 });
+              let gasPrice = ethers.parseUnits('15', 'gwei');
+              try {
+                const netGas = BigInt(await provider.send('eth_gasPrice', []));
+                if (netGas > gasPrice) gasPrice = netGas;
+              } catch (_) {}
 
-    // 🦅 NO .WAIT() HERE! We return the hash and let the confirmation engine handle the rest.
-    txHash = response.hash;
-    console.log(`✅ SUCCESS! XDC Tx Hash: ${txHash}`);
-    break;
-}
+              const chainNonce = await provider.getTransactionCount(wallet.address, 'pending');
+              let attemptedNonce = Math.max(chainNonce, global.__xdcLastNonce + 1);
 
-
-case 'FLARE': {
+              for (let bump = 0; bump < 4; bump++) {
+                try {
+                  const tx = {
+                    to: checksummedContract,
+                    data: data,
+                    value: 0,
+                    gasLimit: 150000,
+                    gasPrice,
+                    nonce: attemptedNonce,
+                    chainId: 50,
+                    type: 0
+                  };
+                  const signedTx = await wallet.signTransaction(tx);
+                  const response = await provider.broadcastTransaction(signedTx);
+                  global.__xdcLastNonce = attemptedNonce;
+                  txHash = response.hash;
+                  break;
+                } catch (sendErr) {
+                  const msg = sendErr.message || '';
+                  if (sendErr.code === 'NONCE_EXPIRED' || sendErr.code === 'REPLACEMENT_UNDERPRICED' || /nonce too low|already known|replacement transaction underpriced/i.test(msg)) {
+                    global.__xdcLastNonce = Math.max(global.__xdcLastNonce, attemptedNonce);
+                    attemptedNonce += 1;
+                    console.warn(`⚠️ [XDC Nonce Bump] ${rpcUrl} bumping nonce to ${attemptedNonce}`);
+                    continue;
+                  }
+                  throw sendErr;
+                }
+              }
+              if (txHash) break;
+            } catch (rpcErr) {
+              lastErr = rpcErr;
+              console.warn(`⚠️ [XDC RPC Failover] ${rpcUrl} failed: ${rpcErr.message}`);
+            }
+          }
+          if (!txHash) throw lastErr || new Error('All XDC RPC endpoints failed');
+        } finally {
+          releaseLock();
+        }
+        console.log(`✅ SUCCESS! XDC Tx Hash: ${txHash}`);
+      break;
+    }
+    case 'FLARE': {
       const sglcnContractAddr = "0x495daFA49eD19f3bFC3ddeb7e048f20ff149778f";
       const rpc = process.env.FLARE_RPC_URL || "https://flare-api.flare.network/ext/C/rpc";
 
       try {
           const provider = new ethers.JsonRpcProvider(rpc);
-
-          // 🦅 1. CHECKSUM EVERYTHING
-          // This stops 'resolveName' because Ethers sees the proper casing and knows it's a hex address.
           const checksummedContract = ethers.getAddress(sglcnContractAddr);
           const checksummedTarget   = ethers.getAddress(target);
-
-          // 🦅 2. OFFLINE WALLET
-          // We create a wallet with NO provider so it physically cannot call 'resolveName'
           const wallet = new ethers.Wallet(process.env.BRIDGE_FLARE_PRIVATE_KEY);
 
-          // 🦅 3. MANUAL DATA ENCODING
-          const iface = new ethers.Interface(["function transfer(address to, uint256 amount)"]);
-          const data = iface.encodeFunctionData("transfer", [checksummedTarget, onChainAmount]);
+          const iface = new ethers.Interface(["function transferFrom(address from, address to, uint256 amount)"]);
+          const data = iface.encodeFunctionData("transferFrom", [ethers.getAddress("0x6fed6c7501ac980548dae096f022ae3758e6decc"), checksummedTarget, onChainAmount]);
 
-          // 🦅 4. THE HARD-CODED DRAFT
           const tx = {
               to: checksummedContract,
               data: data,
@@ -375,141 +419,113 @@ case 'FLARE': {
               type: 0
           };
 
-          console.log(`🚀 BASH BYPASS: Signing raw hex (Total Offline Mode)...`);
-
-          // 🦅 5. SIGN & PUSH
           const signedTx = await wallet.signTransaction(tx);
           const response = await provider.broadcastTransaction(signedTx);
 
           txHash = response.hash;
           console.log(`✅ SUCCESS! Flare Tx Hash: ${txHash}`);
-
       } catch (err) {
           console.error("🆘 BASH ERROR:", err.message);
           throw err;
       }
       break;
     }
-
-case 'XLM': {
-
-      const StellarSdk = require('stellar-sdk');
-
+    case 'XLM': {
+      const StellarSdk = require('@stellar/stellar-sdk');
       const server = new StellarSdk.Horizon.Server(process.env.STELLAR_RPC_URL || "https://horizon.stellar.org");
 
-      // 🦅 1. SANITIZE FIRST
       const rawSecret = (process.env.BRIDGE_STELLAR_SECRET || "").trim();
-
-      // 🦅 2. THEN INITIALIZE THE SOURCE
       const source = StellarSdk.Keypair.fromSecret(rawSecret);
 
-      console.log(`🦅 SENDER ACTIVE: ${source.publicKey()}`);
-
-      // 🦅 1. GENERATE THE ISO 20022 XML (Human Readable)
-      const isoXml = `<?xml version="1.0" encoding="UTF-8"?
-<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08"
-  <FIToFICstmrCdtTrf
-    <GrpHdr
-      <MsgId>SEAGULL-XLM-${Date.now()}</MsgId>
-    </GrpHdr
-    <CdtTrfTxInf
-      <PmtId><EndToEndId>${Math.random().toString(36).substring(2)}</EndToEndId></PmtId
-      <IntrBkSttlmAmt Ccy="${selectedSymbol}">${humanAmount}</IntrBkSttlmAmt
-      <Dbtr><Nm>Seagull Hot Wallet</Nm></Dbtr
-      <Cdtr><Nm>End User</Nm><PstlAdr><AdrLine>${target}</AdrLine></PstlAdr></Cdtr
-    </CdtTrfTxInf
-  </FIToFICstmrCdtTrf
+      const isoXml = `<?xml version="1.0" encoding="UTF-8"?>
+<Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08">
+  <FIToFICstmrCdtTrf>
+    <GrpHdr><MsgId>SEAGULL-XLM-${Date.now()}</MsgId></GrpHdr>
+    <CdtTrfTxInf>
+      <PmtId><EndToEndId>${Math.random().toString(36).substring(2)}</EndToEndId></PmtId>
+      <IntrBkSttlmAmt Ccy="${selectedSymbol}">${humanAmount}</IntrBkSttlmAmt>
+      <Dbtr><Nm>Seagull Hot Wallet</Nm></Dbtr>
+      <Cdtr><Nm>End User</Nm><PstlAdr><AdrLine>${target}</AdrLine></PstlAdr></Cdtr>
+    </CdtTrfTxInf>
+  </FIToFICstmrCdtTrf>
 </Document>`;
 
-      // 🦅 2. CREATE THE ISO ANCHOR (SHA-256 Hash for Memo)
       const xmlHash = crypto.createHash('sha256').update(isoXml).digest();
 
-      // 🦅 3. PREPARE ASSET & ACCOUNT
-        // --- START OF SWAP ---
       let asset;
       const cleanSym = selectedSymbol.toUpperCase();
 
       if (cleanSym === 'XLM') {
           asset = StellarSdk.Asset.native();
       } else {
-          // 🦅 Map DB symbol to the exact Case-Sensitive Stellar Code
           const assetCode = (cleanSym === 'SEAGULLCOIN') ? 'SeagullCoin' : 'SeagullCash';
           const issuer = 'GBC2VA3YMAIVB3A77VNRPKMQI3RAPDUDDP7JI2PE426MGKDDJFPRVWP7';
-
-          console.log(`🎯 STELLAR MAPPING: ${selectedSymbol} -> ${assetCode}`);
           asset = new StellarSdk.Asset(assetCode, issuer);
       }
 
-           // 🦅 BUILD & ANCHOR
-      const account = await server.loadAccount(source.publicKey());
+      const account = await server.loadAccount(process.env.STELLAR_DEPOSIT_ADDRESS || "GD2VMYH62JD2ZGTMMWFCU5YNMASC5NWZ5FM5WN2GWLYAACYXP6BKG44I");
       const tx = new StellarSdk.TransactionBuilder(account, { fee: StellarSdk.BASE_FEE })
         .addOperation(StellarSdk.Operation.payment({
             destination: target,
             asset: asset,
             amount: new Decimal(humanAmount).toFixed(7)
         }))
-        // 🦅 Fix: Use ManageData to anchor the ISO hash so the Memo slot is free
         .addOperation(StellarSdk.Operation.manageData({
             name: 'ISO_2022_HASH',
             value: xmlHash
         }))
-        // 🦅 Fix: Use Memo.text so your StellarListener doesn't ignore the TX
         .addMemo(StellarSdk.Memo.text("SeagullNet-Settlement"))
         .setNetworkPassphrase(StellarSdk.Networks.PUBLIC)
         .setTimeout(30)
         .build();
 
-
       tx.sign(source);
-      console.log(`⚓ Anchoring ISO Hash: ${xmlHash.toString('hex')}`);
-
-      const res = await server.submitTransaction(tx);
-      txHash = res.hash;
-      break;
+      try {
+        const res = await server.submitTransaction(tx);
+        txHash = res.hash;
+      } catch (xlmErr) {
+        const codes = xlmErr?.response?.data?.extras?.result_codes;
+        const detail = codes ? JSON.stringify(codes) : (xlmErr?.response?.data?.title || xlmErr.message);
+        throw new Error(`Stellar Error: ${detail}`);
       }
-
-                    case 'HBAR': {
-      // 🦅 1. DYNAMIC TOKEN RECOVERY
-      // Uses 0.0.3115556 for SeagullCash as per your correction
-      const hToken = (selectedSymbol === 'SEAGULLCASH')  ? "0.0.3115556" 
-      : (process.env.HEDERA_COIN_TOKEN_ID || "0.0.3116734");
-                   
+      break;
+    }
+    case 'HBAR': {
+      const hToken = (selectedSymbol === 'SEAGULLCASH') ? "0.0.3115556" : (process.env.HEDERA_COIN_TOKEN_ID || "0.0.3116734");
       const hAcc = process.env.HEDERA_ACCOUNT_ID || "0.0.10419620";
       const rawKey = process.env.HBAR_HOT_WALLET_KEY || process.env.HEDERA_PRIVATE_KEY || "";
       const hPk = String(rawKey).trim().replace(/^0x/, '');
 
-      if (!hPk || !hAcc) throw new Error(`❌ BRIDGE_SERVICE: Missing HBAR Credentials.`);
-
       const client = HbarClient.forMainnet();
-            let privateKey;
+      let privateKey;
       try {
-          // 🦊 Try Ethereum-style (ECDSA) first
           privateKey = PrivateKey.fromStringECDSA(hPk);
       } catch (e) {
           try {
-              // 🦅 Fallback to Hedera Native (ED25519)
               privateKey = PrivateKey.fromStringED25519(hPk);
           } catch (err) {
-              // 🚨 Last resort: let the SDK try to guess
               privateKey = PrivateKey.fromString(hPk);
           }
       }
       client.setOperator(AccountId.fromString(hAcc), privateKey);
 
-      // 🦅 2. RECIPIENT ROUTER (The EVM Handshake)
-      // Allows bridging to 0x addresses for Flare/XDC/Base
-      const recipient = target.startsWith("0x") 
-          ? AccountId.fromEvmAddress(target) 
-          : AccountId.fromString(target);
+      let recipient;
+      if (target.startsWith("0x")) {
+        try {
+          const mRes = await fetch(`https://mainnet-public.mirrornode.hedera.com/api/v1/accounts/${target}`);
+          const mData = await mRes.json();
+          recipient = mData && mData.account ? AccountId.fromString(mData.account) : AccountId.fromEvmAddress(0, 0, target);
+        } catch (_) {
+          recipient = AccountId.fromEvmAddress(0, 0, target);
+        }
+      } else {
+        recipient = AccountId.fromString(target);
+      }
 
-      // 🦅 3. ISO 20022 GENERATION
       const isoXml = `<?xml version="1.0" encoding="UTF-8"?>
 <Document xmlns="urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08">
   <FIToFICstmrCdtTrf>
-    <GrpHdr>
-      <MsgId>SEAGULL-HBAR-${Date.now()}</MsgId>
-      <CreDtTm>${new Date().toISOString()}</CreDtTm>
-    </GrpHdr>
+    <GrpHdr><MsgId>SEAGULL-HBAR-${Date.now()}</MsgId><CreDtTm>${new Date().toISOString()}</CreDtTm></GrpHdr>
     <CdtTrfTxInf>
       <IntrBkSttlmAmt Ccy="${selectedSymbol}">${humanAmount}</IntrBkSttlmAmt>
       <Dbtr><Nm>Seagull Treasury</Nm></Dbtr>
@@ -519,58 +535,72 @@ case 'XLM': {
 </Document>`;
 
       const xmlHash = crypto.createHash('sha256').update(isoXml).digest('hex');
-      console.log(`⚓ ISO Anchor: ${xmlHash}`);
 
-      // 🦅 4. BUILD & EXECUTE
+      const amtNum = Number(onChainAmount);
       const transaction = await new TransferTransaction()
-        .addTokenTransfer(TokenId.fromString(hToken), AccountId.fromString(hAcc), -onChainAmount)
-        .addTokenTransfer(TokenId.fromString(hToken), recipient, onChainAmount)
-        .setTransactionMemo(xmlHash) // The Long Hash in your wallet
+        .addTokenTransfer(TokenId.fromString(hToken), AccountId.fromString(hAcc), -amtNum)
+        .addTokenTransfer(TokenId.fromString(hToken), recipient, amtNum)
+        .setTransactionMemo(xmlHash)
         .freezeWith(client);
 
       const response = await (await transaction.sign(privateKey)).execute(client);
-      const receipt = await response.getReceipt(client);
+      await response.getReceipt(client);
 
       txHash = response.transactionId.toString();
-      console.log(`✅ HEDERA SUCCESS! Asset: ${selectedSymbol} | TxID: ${txHash}`);
       break;
     }
-
-
-
-        default:
+    default:
       throw new Error(`Chain ${chain} not supported`);
   }
 
-      // 🦅 5. FINAL AUDIT LOG
   const finalIsoRecord = generatePacs008(txHash, target, humanAmount, selectedSymbol, selectedChain);
-  console.log("📄 FINAL ISO 20022 RECORD GENERATED:");
-  console.log(finalIsoRecord);
+  console.log("📄 FINAL ISO 20022 RECORD GENERATED:\n", finalIsoRecord);
 
+  await sendDiscordAlert(
+    `Bridge Payout Sent (${selectedChain})`,
+    `Amount: \`${humanAmount} ${selectedSymbol}\`\nTo: \`${target}\`\nTX: \`${txHash}\``,
+    0x00ff88
+  );
   return txHash;
+  } catch (err) {
+    await sendDiscordAlert(
+      `Bridge Payout Failed (${selectedChain})`,
+      `Amount: \`${humanAmount} ${selectedSymbol}\`\nTo: \`${target}\`\nError: \`${err.message}\``,
+      0xffaa00
+    );
+    throw err;
+  }
 }
 
-
-// 🦅 THE BRIDGE HANDSHAKE (REPLACE YOUR OLD ONE WITH THIS)
 async function execute(session) {
-    // 🦅 SMART ADDRESS DETECTION
-    // Checks every possible spot the address could be hiding
     const targetAddr = session.targetAddr ||
                        session.userWallet ||
                        (session.outbound && session.outbound.destination) ||
                        session.destination;
 
-    // 🦅 SMART AMOUNT DETECTION
-    // Checks if 'amount' is a raw number or hidden inside an object
     let targetAmount = session.amount || (session.outbound && session.outbound.amount);
     if (typeof targetAmount === 'object' && targetAmount.amount) {
         targetAmount = targetAmount.amount;
     }
 
-    const targetAsset = session.asset || (session.outbound && session.outbound.symbol) || "SEAGULLCASH";
-    const targetChain = session.toChain || (session.outbound && session.outbound.chain) || "FLARE";
+    // 🦅 ENFORCE EXPLICIT ASSET: Throw an error if no asset is provided instead of defaulting to Cash
+    const targetAsset = session.asset || 
+                        session.symbol || 
+                        session.toSymbol || 
+                        (session.outbound && session.outbound.symbol) || 
+                        (session.conversion && session.conversion.token) || 
+                        session.toToken;
 
-    // 🦅 SAFETY LOCK
+    if (!targetAsset) {
+        throw new Error("❌ EXECUTE ERROR: Missing target asset symbol. Refusing to guess or default to prevent asset mismatch.");
+    }
+                        
+    const targetChain = session.toChain || (session.outbound && session.outbound.chain);
+
+    if (!targetChain) {
+        throw new Error("❌ EXECUTE ERROR: Missing target chain in session object.");
+    }
+
     if (!targetAddr || targetAddr === "undefined") {
         console.log("DEBUG SESSION OBJECT:", JSON.stringify(session, null, 2));
         throw new Error("❌ EXECUTE ERROR: Target Address not found in session object.");
@@ -584,8 +614,6 @@ async function execute(session) {
     );
 }
 
-
-module.exports = {
-    settleOnChain,
+module.exports = {                                                                                    settleOnChain,
     execute
 };

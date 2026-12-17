@@ -44,3 +44,26 @@ coverage/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+
+# 🧹 Backup & Editor Save Guardrails
+*.bak*
+*.save
+*.save.*
+nano.*.save
+backups/
+
+# 🛡️ Swap Files, Binaries & Scratch Guardrails
+*.swp
+*.swo
+.*.swp
+..env*
+*.deb
+*.tar.gz
+kubo/
+seagull-frontend/
+UnifiedOrchestrator.j
+backifill.js
+t
+src/components/NFTGallery.jsxm
+src/components/NFTMarketplace.jsx7
+src/components/Swap.jsxml

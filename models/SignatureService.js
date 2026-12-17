@@ -1,6 +1,6 @@
 const { ethers } = require('ethers');
 const rippleKeypairs = require('ripple-keypairs');
-const StellarSdk = require('stellar-sdk');
+const StellarSdk = require('@stellar/stellar-sdk');
 const { PublicKey } = require('@hashgraph/sdk');
 
 /**

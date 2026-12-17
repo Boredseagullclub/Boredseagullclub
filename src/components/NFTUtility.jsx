@@ -97,8 +97,8 @@ const NFTUtility = ({ userAddress }) => {
         </div>
       ) : (
         <NFTGallery
-            holdings={holdings}
-            onClaim={(id) => console.log(`Claiming: ${id}`)}
+          holdings={holdings}
+          onClaim={(id) => console.log(`Claiming: ${id}`)}
         />
       )}
     </div>

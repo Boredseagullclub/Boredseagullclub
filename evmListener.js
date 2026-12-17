@@ -5,19 +5,15 @@ const config = require('./config');
 
 const Deposit = require('./models/Deposit');
 const User = require('./models/User');
+const { handleInboundDeposit } = require('./UnifiedOrchestrator'); // 🦅 Added Orchestrator
 
-// Hardened redundancy pools with active fallback endpoints (Ankr Excluded)
 const SUPPORTED_CHAINS = {
   XDC: {
     name: 'XDC',
     endpoints: [
-      process.env.XDC_RPC_URL,
-      'https://erpc.xdcrpc.com/',              // High-Throughput Cluster Alternate
-      'https://arpc.xinfin.network/',          // Premium Tatum Gate Anchor
-      'https://50.rpc.thirdweb.com/',          // High-Availability Mirror
-      'https://rpc.xdc.org',                   // Canonical Foundation Node
-      'https://rpc.xinfin.network'             // Standard Public Fallback Node
-    ].filter(Boolean),
+      'https://erpc.xdcrpc.com/',
+      'https://rpc.xinfin.network'
+    ],
     chainId: 50,
     nativeToken: 'XDC',
     decimals: 18,
@@ -25,171 +21,205 @@ const SUPPORTED_CHAINS = {
   FLR: {
     name: 'FLR',
     endpoints: [
-      process.env.FLR_RPC_URL,
-      'https://flare.public-rpc.com',          // High-Availability Mirror Route
+      'https://flare.public-rpc.com',
       'https://flare-api.flare.network/ext/C/rpc'
-    ].filter(Boolean),
+    ],
     chainId: 14,
     nativeToken: 'FLR',
     decimals: 18,
   },
+  HBAR: {
+    name: 'HBAR',
+    endpoints: ['https://mainnet.hashio.io/api'],
+    chainId: 295,
+    nativeToken: 'HBAR',
+    decimals: 18, // Adjust if your HSCS contract uses 6
+  }
 };
 
 const TRANSFER_SIG = ethers.id ? ethers.id('Transfer(address,address,uint256)') : ethers.utils.id('Transfer(address,address,uint256)');
-
 let providers = {};
 let isRunning = {};
 
 async function startEvmListeners() {
   for (const [chainKey, chainConfig] of Object.entries(SUPPORTED_CHAINS)) {
     logger.info({ module: 'EvmListener', event: 'start', chain: chainKey });
-    await startEvmListener(chainKey, chainConfig);
+    startEvmListenerWithBackoff(chainKey, chainConfig);
   }
 }
 
-async function startEvmListener(chainKey, chainConfig) {
+function startEvmListenerWithBackoff(chainKey, chainConfig, attempt = 0) {
   if (isRunning[chainKey]) return;
-  isRunning[chainKey] = true;
 
-  let providerConnected = false;
+  const network = ethers.Network.from(chainConfig.chainId);
+  const httpEndpoints = chainConfig.endpoints.filter(ep => ep.startsWith('https://') || ep.startsWith('http://'));
+  let activeUrl = httpEndpoints[attempt % httpEndpoints.length] || chainConfig.endpoints[0];
 
-  for (const url of chainConfig.endpoints) {
-    if (providerConnected) break;
+  try {
+    const provider = new (ethers.JsonRpcProvider || ethers.providers.JsonRpcProvider)(activeUrl, network, {
+      staticNetwork: network,
+      batchMaxCount: 1
+    });
 
-    try {
-      const isWss = url.startsWith('wss://') || url.startsWith('ws://');
-      const provider = isWss
-        ? new ethers.WebSocketProvider(url)
-        : new (ethers.JsonRpcProvider || ethers.providers.JsonRpcProvider)(url, undefined, {
-            staticNetwork: ethers.Network.from(chainConfig.chainId)
+    if (typeof provider.detectNetwork === 'function') {
+      provider.detectNetwork = async () => network;
+    }
+
+    provider.pollingInterval = 12000;
+
+    provider.getBlockNumber().then(() => {
+      providers[chainKey] = provider;
+      isRunning[chainKey] = true;
+      logger.info({ module: 'EvmListener', event: 'connected', chain: chainKey, activeUrl });
+
+        let lastScannedBlock = 0;
+
+      provider.on('block', async (currentBlock) => {
+        try {
+    const targetBlock = currentBlock - 4;
+if (targetBlock < 0) return;
+
+
+          if (!lastScannedBlock) {
+            lastScannedBlock = targetBlock - 1;
+          }
+          if (targetBlock <= lastScannedBlock) return;
+
+          const fromBlock = lastScannedBlock + 1;
+          const toBlock = targetBlock;
+
+          const logs = await provider.getLogs({
+            fromBlock: fromBlock,
+            toBlock: toBlock,
+            topics: [TRANSFER_SIG]
           });
 
-      // Simple baseline health probe to verify endpoint responsiveness
-      await provider.getBlockNumber();
+          lastScannedBlock = toBlock; // Update marker AFTER fetching
 
-      providers[chainKey] = provider;
-      providerConnected = true;
-
-      // Process new block frames via sequential parsing
-      provider.on('block', async (blockNumber) => {
-        try {
-          const targetBlock = chainKey === 'FLR' ? blockNumber - 3 : blockNumber;
-          if (targetBlock < 0) return;
-
-          const block = await provider.getBlock(targetBlock, true);
-          if (!block || !block.transactions) return;
-
-          logger.debug({ module: 'EvmListener', chain: chainKey, event: 'block_received', block: targetBlock, txCount: block.transactions.length });
-
-          // METERED PACING PIPELINE (Prevents Node 429 Rate-Exhaustion BANS)
-          // Walks transactions sequentially rather than blasting a parallel network wall
-          for (const tx of block.transactions) {
+          for (const log of logs) {
             try {
-              // 1. Evaluate Native Token Movement
-              if (tx.to && tx.value > 0n) {
-                await processNativeTransfer(tx, chainKey, chainConfig);
-              }
-
-              // 2. Extract and Evaluate Contract Receipts
-              const receipt = await provider.getTransactionReceipt(tx.hash);
-              if (receipt && receipt.status === 1 && receipt.logs) {
-                for (const log of receipt.logs) {
-                  if (log.topics && log.topics[0] === TRANSFER_SIG) {
-                    await processTransferLog(log, chainKey, chainConfig, tx.hash);
-                  }
-                }
-              }
-
-              // Minor execution delay (15ms) to give the RPC load balancer breathing room
-              await new Promise(resolve => setTimeout(resolve, 15));
-
-            } catch (txErr) {
-              // Catches isolated transaction failures without crashing the block parser thread
-              logger.debug({ module: 'EvmListener', chain: chainKey, event: 'tx_parse_failed', txHash: tx.hash, error: txErr.message });
-            }
+              await processTransferLog(log, chainKey, chainConfig);
+            } catch (logErr) {}
           }
-
-        } catch (err) {
-          if (err.message.includes('unfinalized') || err.message.includes('-32000')) {
-            logger.debug({ module: 'EvmListener', chain: chainKey, event: 'unfinalized_block_skipped', blockNumber });
-          } else {
-            logger.error({ module: 'EvmListener', chain: chainKey, error: err.message });
-          }
+        } catch (blockErr) {
+          logger.debug({ module: 'EvmListener', chain: chainKey, event: 'block_poll_error', error: blockErr.message });
         }
       });
 
-      logger.info({ module: 'EvmListener', event: 'connected', chain: chainKey, activeUrl: url });
+    }).catch(err => {
+      throw err;
+    });
 
-      if (provider.websocket) provider.websocket.on('close', () => {
-        logger.warn({ module: 'EvmListener', chain: chainKey, event: 'disconnected' });
-        isRunning[chainKey] = false;
-        setTimeout(() => startEvmListener(chainKey, chainConfig), 5000);
-      });
-
-    } catch (err) {
-      logger.warn({ module: 'EvmListener', chain: chainKey, event: 'rpc_bypass', url, error: err.message });
-    }
-  }
-
-  if (!providerConnected) {
-    logger.error({ module: 'EvmListener', chain: chainKey, error: 'All gateway endpoints exhausted or blocked.' });
+  } catch (err) {
+    logger.debug({ module: 'EvmListener', chain: chainKey, event: 'endpoint_failed', url: activeUrl });
     isRunning[chainKey] = false;
-    setTimeout(() => startEvmListener(chainKey, chainConfig), 10000);
+    const nextAttempt = attempt + 1;
+    const delay = Math.min(1000 * Math.pow(2, nextAttempt), 30000);
+    setTimeout(() => startEvmListenerWithBackoff(chainKey, chainConfig, nextAttempt), delay);
   }
 }
 
-// Native token processing (XDC/FLR)
-async function processNativeTransfer(tx, chainKey, chainConfig) {
-  // Sanitize address layout cleanly to standard 0x lower strings (prevents v6 ENS operational crashes)
-  const toAddr = tx.to.toLowerCase().replace(/^xdc/, '0x');
-  const user = await User.findOne({ [`evmDeposits.${chainKey}`]: toAddr }).lean();
-  if (!user) return;
-
-  const formatUnits = ethers.formatUnits || ethers.utils.formatUnits;
-  const amount = formatUnits(tx.value, chainConfig.decimals);
-  const cleanFromAddress = tx.from.toLowerCase().replace(/^xdc/, '0x');
-
-  await Deposit.updateOne(
-    { txHash: tx.hash, chain: chainKey },
-    {
-      $setOnInsert: {
-        userId: user._id,
-        walletAddress: cleanFromAddress,
-        chain: chainKey,
-        token: chainConfig.nativeToken,
-        txHash: tx.hash,
-        amount: mongoose.Types.Decimal128.fromString(amount),
-        txTimestamp: new Date(),
-        status: 'DETECTED',
-        confirmations: 1,
-      }
-    },
-    { upsert: true }
-  );
-
-  logger.info({ module: 'EvmListener', chain: chainKey, event: 'native_deposit', txHash: tx.hash, amount });
-}
-
-// ERC-20 log processing (SeagullCoin and SeagullCash tracking)
-async function processTransferLog(log, chainKey, chainConfig, parentTxHash) {
+async function processTransferLog(log, chainKey, chainConfig) {
   if (!log.topics || log.topics.length !== 3) return;
 
-  const to = '0x' + log.topics[2].slice(-40).toLowerCase();
-  const user = await User.findOne({ [`evmDeposits.${chainKey}`]: to }).lean();
-  if (!user) return;
+  const rawFrom = log.topics[1].slice(-40).toLowerCase();
+  const rawTo = log.topics[2].slice(-40).toLowerCase();
 
-  const logAddressClean = log.address.toLowerCase().replace(/^xdc/, '0x');
-  const tokenInfo = Object.values(config.TOKENS || {}).find(t => t.networks?.[chainKey]?.contract === logAddressClean);
-  if (!tokenInfo) return;
+  const cleanFromAddress = '0x' + rawFrom;
+  const cleanToAddress = '0x' + rawTo;
+
+  // Master Deposit Address
+  const MASTER_DEPOSITS = [ "3b51f488f729e5cfa566990fd7f069f364b6984d", "6fed6c7501ac980548dae096f022ae3758e6decc", "00000000000000000000000000000000009ef0a4" ];
+
+
+  // 1. LOUD DETECTION
+  if (MASTER_DEPOSITS.includes(rawTo)) {
+    console.log(`[${chainKey}-TREASURY-HIT] 🚨 INBOUND DETECTED | Hash: ${log.transactionHash.slice(0,15)}... | From: ${cleanFromAddress}`);
+  }
+
+  const toRegex = new RegExp(`^(0x|xdc)?${rawTo}$`, 'i');
+  const fromRegex = new RegExp(`^(0x|xdc)?${rawFrom}$`, 'i');
+
+    const logAddressClean = log.address.toLowerCase().replace(/^xdc/, '0x');
+  
+  const tokenInfo = Object.values(config.TOKENS || {}).find(t => {
+    const netConfig = t.networks?.[chainKey] || {};
+    const configContract = (netConfig.contract || netConfig.issuer || netConfig.tokenId || '').toLowerCase();
+    
+    // Check standard EVM match
+    if (configContract.replace(/^xdc/, '0x') === logAddressClean) return true;
+    
+    // 🦅 HEDERA EVM FALLBACK: Check if the log address matches the specific SeagullCash / SeagullCoin EVM contracts
+    if (chainKey === 'HBAR') {
+      if (logAddressClean === '0x00000000000000000000000000000000002f8a24') return t.symbol === 'SEAGULLCASH';
+      // Add your SeagullCoin HBAR EVM contract address here if it differs
+    }
+    
+    return false;
+  });
+
+  // 2. THE KILL SWITCH CHECK
+  if (!tokenInfo) {
+    if (MASTER_DEPOSITS.includes(rawTo)) { 
+      console.log(`[${chainKey}-ERROR] ❌ Dropping transaction! Contract (${logAddressClean}) doesn't match config.TOKENS`);
+    }
+    return; 
+  }
+
+
 
   const tokenSymbol = tokenInfo.symbol;
   const decimals = tokenInfo.networks[chainKey].decimals || 18;
-  
   const formatUnits = ethers.formatUnits || ethers.utils.formatUnits;
   const amount = formatUnits(log.data, decimals);
+  const txHash = log.transactionHash;
 
-  const txHash = log.transactionHash || parentTxHash;
-  const cleanFromAddress = '0x' + log.topics[1].slice(-40).toLowerCase();
+  console.log(`[EVM-INSPECT] ${chainKey} Transfer: ${txHash.slice(0, 12)}... | ${amount} ${tokenSymbol} | From: ${cleanFromAddress}`);
+
+    // 3. BRIDGE TICKET CHECK
+  const bridgeMatch = await mongoose.connection.db.collection('tickets').findOne(
+    {
+      $or: [
+        // 🦅 STRICT MATCH 1: Prioritize the ephemeral temp wallet first
+        { depositAddress: toRegex, depositAddress: { $nin: MASTER_DEPOSITS } },
+        // 🦅 STRICT MATCH 2: If sent to Master Treasury, match exact Wallet AND Amount
+        { walletAddress: fromRegex, amount: amount },
+        { walletAddress: fromRegex, amount: Number(amount) }
+      ],
+      status: { $in: ['PENDING', 'AWAITING_DEPOSIT', 'DETECTED'] }
+    },
+    // 🦅 THE "STOP GUESSING" FIX: Always grab the newest ticket (-1), not a stale one from yesterday
+    { sort: { _id: -1 } } 
+  );
+
+  if (bridgeMatch) {
+    // 🦅 THE SPAM FIX: Stops the Red X E11000 database errors by killing duplicates instantly
+    if (bridgeMatch.sourceTxHash === txHash) {
+      return; 
+    }
+
+    console.log(`[EVM-LISTENER] Bridge ticket matched for EVM deposit. Routing to orchestrator.`);
+
+    await mongoose.connection.db.collection('tickets').updateOne(
+      { _id: bridgeMatch._id },
+      { $set: { sourceTxHash: txHash } }
+    );
+
+    const syntheticTag = bridgeMatch.memo || bridgeMatch.tag || bridgeMatch.session_id || bridgeMatch._id.toString();
+
+    await handleInboundDeposit(chainKey, {
+      hash: txHash,
+      amount: amount,
+      tag: syntheticTag
+    });
+
+    return;
+  }
+
+
+  // 4. STANDARD USER DEPOSIT FALLBACK
+  const user = await User.findOne({ [`evmDeposits.${chainKey}`]: { $regex: toRegex } }).lean();
+  if (!user) return;
 
   await Deposit.updateOne(
     { txHash: txHash, chain: chainKey },
@@ -209,7 +239,30 @@ async function processTransferLog(log, chainKey, chainConfig, parentTxHash) {
     { upsert: true }
   );
 
-  logger.info({ module: 'EvmListener', chain: chainKey, event: 'token_deposit', token: tokenSymbol, txHash, amount });
+  logger.info({
+    module: 'EvmListener',
+    event: 'deposit_detected',
+    chain: chainKey,
+    token: tokenSymbol,
+    amount,
+    txHash
+  });
+}
+
+
+
+// Ensure direct execution starts the listener and connects to the database
+if (require.main === module) {
+  const mongoUri = process.env.MONGO_URI || "mongodb://localhost:27017/boredseagullclub";
+  mongoose.connect(mongoUri)
+    .then(() => {
+      logger.info({ module: 'EvmListener', event: 'db_connected' });
+      startEvmListeners();
+    })
+    .catch(err => {
+      logger.error({ module: 'EvmListener', event: 'db_connection_failed', error: err.message });
+      process.exit(1);
+    });
 }
 
 module.exports = startEvmListeners;

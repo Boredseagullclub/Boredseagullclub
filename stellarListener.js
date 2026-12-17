@@ -1,86 +1,37 @@
-// stellarListener.js
+const StellarSdk = require('@stellar/stellar-sdk');
+const mongoose = require('mongoose');
+const Decimal = require('decimal.js');
 
-const StellarSdk = require('stellar-sdk');
 const Deposit = require('./models/Deposit');
 const User = require('./models/User');
 const Ledger = require('./models/Ledger');
 const logger = require('./logger');
 const axios = require('axios');
 const client = require('prom-client');
-const { register } = require('./services/metrics');   // or './metrics' depending on exact path
+const { register } = require('./services/metrics');
+const { handleInboundDeposit } = require('./UnifiedOrchestrator'); // 🦅 Added Orchestrator
 
 const HORIZON = process.env.STELLAR_HORIZON_URL || 'https://horizon.stellar.org';
 const DEPOSIT_ADDRESS = process.env.STELLAR_DEPOSIT_ADDRESS;
 const SEAGULLCASH_ISSUER =
   process.env.STELLAR_SEAGULLCASH_ISSUER ||
   'GBC2VA3YMAIVB3A77VNRPKMQI3RAPDUDDP7JI2PE426MGKDDJFPRVWP7';
-const SLACK_WEBHOOK = process.env.SLACK_WEBHOOK_URL;
 
 const server = new StellarSdk.Horizon.Server(HORIZON);
 
 let highestSeenLedger = 0;
 let reconnectAttempts = 0;
 
-const depositBuffer = [];
-const FLUSH_INTERVAL = 1000;
-const MAX_BATCH = 1000;
-const BUFFER_WARNING_THRESHOLD = 5000;
-const RECONNECT_ALERT_THRESHOLD = 5;
-
-// Prometheus metrics — using the shared register
-const depositsBuffered = new client.Counter({
-  name: 'stellar_deposits_buffered_total',
-  help: 'Total number of Stellar deposits buffered',
-  labelNames: ['token'],
-  registers: [register]          // ← this is the important part
-});
-
-const depositsFlushed = new client.Counter({
-  name: 'stellar_deposits_flushed_total',
-  help: 'Total number of Stellar deposits flushed to database',
-  labelNames: ['status'],
-  registers: [register]
-});
-
-const reconnectCount = new client.Counter({
-  name: 'stellar_reconnect_total',
-  help: 'Total reconnection attempts to Stellar Horizon',
-  registers: [register]
-});
-
-const ledgerLag = new client.Gauge({
-  name: 'stellar_ledger_lag',
-  help: 'Current lag between highest seen ledger and latest ledger',
-  registers: [register]
-});
-
-const bufferSize = new client.Gauge({
-  name: 'stellar_deposit_buffer_size',
-  help: 'Current number of deposits in buffer waiting to be flushed',
-  registers: [register]
-});
-
-setInterval(flushDeposits, FLUSH_INTERVAL);
 setInterval(updateLedgerLag, 60000);
 setInterval(saveLedgerCheckpoint, 30000);
 
 async function startStellarListener() {
-  logger.info({
-    module: 'StellarListener',
-    event: 'start',
-    depositAddress: DEPOSIT_ADDRESS,
-    horizon: HORIZON
-  });
+  console.log(`[STELLAR-LISTENER] Booting up... Watching ${DEPOSIT_ADDRESS} on ${HORIZON}`);
 
   const lastLedger = await Ledger.findOne({ chain: 'XLM' }).sort({ ledger_index: -1 });
-
   if (lastLedger) {
     highestSeenLedger = lastLedger.ledger_index;
-    logger.info({
-      module: 'StellarListener',
-      event: 'resumed',
-      ledger: highestSeenLedger
-    });
+    console.log(`[STELLAR-LISTENER] Resuming from ledger: ${highestSeenLedger}`);
   }
 
   await scanGaps();
@@ -89,15 +40,10 @@ async function startStellarListener() {
 
 function startStream() {
   reconnectAttempts = 0;
+  // 🦅 FIXED CURSOR: Horizon streams require paging_tokens, not ledgers.
+  const cursor = 'now'; 
 
-  const cursor = highestSeenLedger ? `ledger:${highestSeenLedger}` : 'now';
-
-  logger.info({
-    module: 'StellarListener',
-    event: 'stream_started',
-    cursor,
-    reconnectAttempt: reconnectAttempts
-  });
+  console.log(`[STELLAR-LISTENER] Connecting to live stream (cursor: now)...`);
 
   const es = server
     .payments()
@@ -109,45 +55,14 @@ function startStream() {
         try {
           await handlePayment(payment);
         } catch (err) {
-          logger.error({
-            module: 'StellarListener',
-            event: 'payment_processing_error',
-            error: err.message,
-            txHash: payment?.transaction_hash
-          });
+          console.error(`[STELLAR-LISTENER] ❌ Payment processing error:`, err.message);
         }
       },
-
       onerror: (err) => {
-        logger.error({
-          module: 'StellarListener',
-          event: 'stream_error',
-          error: err.message || err
-        });
-
+        console.error(`[STELLAR-LISTENER] ⚠️ Stream error! Reconnecting...`, err.message || err);
         es.close();
-
         reconnectAttempts++;
-        reconnectCount.inc();
-
         const delay = Math.min(1000 * Math.pow(1.6, reconnectAttempts), 60000);
-
-        logger.warn({
-          module: 'StellarListener',
-          event: 'reconnecting',
-          attempt: reconnectAttempts,
-          delayMs: delay
-        });
-
-        if (reconnectAttempts >= RECONNECT_ALERT_THRESHOLD) {
-          sendSlackAlert(
-            `🚨 Stellar listener repeated reconnects (${reconnectAttempts})!\n` +
-            `Horizon: ${HORIZON}\n` +
-            `Last known ledger: ${highestSeenLedger}\n` +
-            `Check network/Horizon status.`
-          );
-        }
-
         setTimeout(startStream, delay);
       }
     });
@@ -157,185 +72,161 @@ async function handlePayment(payment) {
   if (payment.type !== 'payment') return;
 
   const ledger = payment.ledger;
-
   if (ledger > highestSeenLedger) {
     highestSeenLedger = ledger;
   }
 
   const txHash = payment.transaction_hash;
-
-  const exists = await Deposit.exists({ txHash });
-  if (exists) return;
-
   const tx = payment.transaction_attr;
-
+  
   let memo = null;
-  if (tx.memo_type === 'text') memo = tx.memo;
-  if (tx.memo_type === 'id') memo = tx.memo?.toString();
-
-  if (!memo) {
-    logger.warn({ module: 'StellarListener', event: 'ignored_no_memo', txHash, ledger });
-    return;
-  }
-
-  if (!/^\d+$/.test(memo)) {
-    logger.warn({ module: 'StellarListener', event: 'ignored_invalid_memo', txHash, memo, ledger });
-    return;
-  }
-
-  const user = await User.findOne({ depositTag: memo }, { _id: 1 });
-  if (!user) {
-    logger.info({ module: 'StellarListener', event: 'ignored_unknown_memo', txHash, memo });
-    return;
-  }
+  if (tx && tx.memo_type === 'text') memo = tx.memo;
+  if (tx && tx.memo_type === 'id') memo = tx.memo?.toString();
 
   let token = 'XLM';
   let amount = payment.amount;
 
   if (payment.asset_type !== 'native') {
+    // 🦅 CASE-INSENSITIVE SMART CHECK
+    const code = payment.asset_code ? payment.asset_code.toUpperCase() : '';
     if (
-      payment.asset_code === 'SeagullCash' &&
+      (code === 'SEAGULLCASH' || code === 'SGCASH') &&
       payment.asset_issuer === SEAGULLCASH_ISSUER
     ) {
-      token = 'SeagullCash';
+      token = 'SEAGULLCASH'; 
     } else {
-      return;
+      return; 
     }
   }
 
-  depositBuffer.push({
-    walletAddress: payment.from,
-    chain: 'XLM',
-    token,
-    txHash,
-    amount,
-    confirmations: 1,
-    ledgerIndex: ledger,
-    timestamp: new Date(payment.created_at),
-    status: 'DETECTED',
-    memo
+  console.log(`[STELLAR-INSPECT] Evaluating tx: ${txHash.slice(0, 12)}... | Asset: ${token} | Memo: ${memo || 'NONE'}`);
+
+  if (!memo) return;
+
+  // 🦅 1. CHECK FOR BRIDGE TICKET FIRST (Orchestrator Integration)
+  const safeMemoNum = !isNaN(memo) ? Number(memo) : memo;
+  
+  const bridgeMatch = await mongoose.connection.db.collection('tickets').findOne({
+    $or: [
+      { memo: memo },
+      { memo: safeMemoNum },
+      { tag: memo },
+      { tag: safeMemoNum }
+    ],
+    status: { $in: ['PENDING', 'AWAITING_DEPOSIT', 'DETECTED'] }
   });
 
-  depositsBuffered.inc({ token });
-  bufferSize.set(depositBuffer.length);
-
-  logger.info({
-    module: 'StellarListener',
-    event: 'buffered_deposit',
-    txHash,
-    amount,
-    token,
-    memo,
-    from: payment.from,
-    ledger
-  });
-
-  if (depositBuffer.length >= MAX_BATCH) {
-    await flushDeposits();
+  if (bridgeMatch) {
+    console.log(`[STELLAR-LISTENER] Bridge ticket matched for identifier: ${memo}. Routing to orchestrator.`);
+    await handleInboundDeposit('XLM', {
+      hash: txHash,
+      amount: amount,
+      memo: memo
+    });
+    return; // Exit here so it doesn't try to credit a standard user wallet
   }
-}
 
-async function flushDeposits() {
-  if (depositBuffer.length === 0) return;
+  // 🦅 2. NOW CHECK IF IT ALREADY EXISTS FOR STANDARD USER WALLET
+  const exists = await Deposit.exists({ txHash, chain: 'XLM' });
+  if (exists) {
+    console.log(`[STELLAR-LISTENER] ⚠️ Transaction ${txHash.slice(0,12)} already indexed. Skipping.`);
+    return;
+  }
 
-  const batch = depositBuffer.splice(0);
-  bufferSize.set(depositBuffer.length);
+  if (!/^\d+$/.test(memo)) {
+    return;
+  }
 
+  const user = await User.findOne({ depositTag: memo }, { _id: 1 });
+  if (!user) {
+    return;
+  }
+
+  console.log(`[STELLAR-LISTENER] Standard deposit matched for User: ${user._id}. Crediting wallet.`);
+
+  const session = await mongoose.startSession();
   try {
-    await Deposit.insertMany(batch, { ordered: false });
-    depositsFlushed.inc({ status: 'success' }, batch.length);
+    await session.withTransaction(async () => {
+      await Deposit.create([{
+        userId: user._id,
+        walletAddress: payment.from,
+        chain: 'XLM',
+        token,
+        txHash,
+        amount: mongoose.Types.Decimal128.fromString(amount),
+        confirmations: 1,
+        ledgerIndex: ledger,
+        timestamp: new Date(payment.created_at),
+        status: 'DETECTED',
+        memo
+      }], { session });
 
-    logger.info({
-      module: 'StellarListener',
-      event: 'flushed_batch',
-      count: batch.length,
-      bufferRemaining: depositBuffer.length
-    });
-  } catch (err) {
-    depositsFlushed.inc({ status: 'failed' });
-    depositBuffer.unshift(...batch);
-    bufferSize.set(depositBuffer.length);
-
-    logger.error({
-      module: 'StellarListener',
-      event: 'flush_failed',
-      error: err.message,
-      batchSize: batch.length
-    });
-
-    if (depositBuffer.length > BUFFER_WARNING_THRESHOLD) {
-      sendSlackAlert(
-        `⚠️ Stellar deposit buffer critically high: ${depositBuffer.length} items!\n` +
-        `Possible DB bottleneck or overload. Flush failed.`
+      await User.updateOne(
+        { _id: user._id },
+        { $inc: { [`balances.${token}`]: mongoose.Types.Decimal128.fromString(amount) } },
+        { session }
       );
+    });
+    console.log(`[STELLAR-LISTENER] ✅ Successfully credited ${amount} ${token} to user.`);
+  } catch (err) {
+    if (err.code !== 11000) {
+      console.error(`[STELLAR-LISTENER] ❌ Database write failed:`, err.message);
     }
+  } finally {
+    session.endSession();
   }
 }
 
 async function saveLedgerCheckpoint() {
   if (!highestSeenLedger) return;
-
   try {
     await Ledger.findOneAndUpdate(
       { chain: 'XLM' },
       { ledger_index: highestSeenLedger, updatedAt: new Date() },
       { upsert: true }
     );
-  } catch (err) {
-    logger.error({
-      module: 'StellarListener',
-      event: 'checkpoint_failed',
-      error: err.message
-    });
-  }
+  } catch (err) {}
 }
 
 async function updateLedgerLag() {
   try {
     const latest = (await server.ledgers().order('desc').limit(1).call()).records[0].sequence;
-    ledgerLag.set(latest - highestSeenLedger);
-  } catch (err) {
-    logger.debug({ module: 'StellarListener', event: 'lag_update_failed', error: err.message });
-  }
+  } catch (err) {}
 }
 
 async function scanGaps() {
   try {
-    logger.info({ module: 'StellarListener', event: 'gap_scan_start' });
-
+    console.log(`[STELLAR-LISTENER] Scanning recent ledgers for missed transactions...`);
     const recent = await server
       .payments()
       .forAccount(DEPOSIT_ADDRESS)
       .order('desc')
-      .limit(200)
+      .limit(20)
       .join('transactions')
       .call();
 
     for (const payment of recent.records.reverse()) {
       await handlePayment(payment);
     }
-
-    logger.info({ module: 'StellarListener', event: 'gap_scan_complete' });
+    console.log(`[STELLAR-LISTENER] Gap scan complete.`);
   } catch (err) {
-    logger.error({
-      module: 'StellarListener',
-      event: 'gap_scan_failed',
-      error: err.message
-    });
+    console.error(`[STELLAR-LISTENER] ❌ Gap scan failed:`, err.message);
   }
 }
 
-async function sendSlackAlert(message) {
-  if (!SLACK_WEBHOOK) return;
-  try {
-    await axios.post(SLACK_WEBHOOK, { text: message });
-  } catch (err) {
-    logger.error({
-      module: 'SlackAlert',
-      event: 'failed',
-      error: err.message
+// 🦅 THE MISSING IGNITION BLOCK
+// This tells PM2 to actually start the connection and run the listener
+if (require.main === module) {
+  const mongoUri = process.env.MONGO_URI || "mongodb://127.0.0.1:27017/boredseagullclub";
+  mongoose.connect(mongoUri)
+    .then(() => {
+      console.log('✅ [STELLAR-LISTENER] MongoDB connected. Initiating worker...');
+      startStellarListener();
+    })
+    .catch(err => {
+      console.error('❌ [STELLAR-LISTENER] MongoDB connection failed:', err);
+      process.exit(1);
     });
-  }
 }
 
 module.exports = startStellarListener;

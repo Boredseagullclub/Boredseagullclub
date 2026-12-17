@@ -15,8 +15,41 @@ const LOGOS = {
 };
 
 /**
- * Universal Scouter Core Engine
- * Aggregates Live Network States, Native Ledgers, Enterprise ISO Documents & True System Richlist
+ * Helper to instantly write/update a wallet's live balance into MongoDB holder collections
+ */
+async function persistLiveBalanceToDb(chain, ticker, walletAddress, balance) {
+    try {
+        if (mongoose.connection.readyState !== 1) return;
+        const db = mongoose.connection.useDb('SeagullNet');
+        const normChain = chain.toUpperCase();
+        const normTicker = ticker.toUpperCase();
+        
+        let colName = null;
+        if (normChain === 'XDC') colName = 'xdc_holders';
+        else if (normChain === 'FLARE') colName = 'flare_holders';
+        else if (normChain === 'HEDERA' && normTicker === 'SGCSH') colName = 'hedera_sgcsh_holders';
+        else if (normChain === 'STELLAR' && (normTicker === 'SGCSH' || normTicker === 'SGC')) {
+            colName = normTicker === 'SGC' ? 'stellar_sgc_holders' : 'stellar_sgcsh_holders';
+        }
+        else if (normChain === 'XRPL') {
+            colName = normTicker === 'SGC' ? 'xrpl_sgc_holders' : 'xrpl_sgcsh_holders';
+        }
+
+        if (colName && walletAddress) {
+            await db.collection(colName).updateOne(
+                { walletAddress: walletAddress.toLowerCase() },
+                { $set: { balance: parseFloat(balance || 0), lastUpdated: new Date() } },
+                { upsert: true }
+            );
+        }
+    } catch (dbErr) {
+        console.warn(`⚠️ Live DB persistence skipped for ${chain}/${ticker}:`, dbErr.message);
+    }
+}
+
+/**
+ * Universal Scouter Core Engine - Scalable & Optimized Version
+ * Uses parallel async execution for richlists and unblocked database querying.
  */
 async function executeMultiChainScout(address) {
     const scoutReport = [];
@@ -49,16 +82,16 @@ async function executeMultiChainScout(address) {
                     await client.connect();
 
                     // Live XRP Drops
-                    const accountInfo = await client.request({ command: "account_info", account: cleanAddress, ledger_index: "validated" });
+                    const accountInfo = await client.request({ command: "account_info", account: cleanAddress, ledger_index: "current" });
                     const xrpBalance = xrpl.dropsToXrp(accountInfo.result.account_data.Balance);
                     scoutReport.push({
-                        name: 'XRP', symbol: 'XRP', ticker: 'XRP', chain: 'XRPL',                                                                         
+                        name: 'XRP', symbol: 'XRP', ticker: 'XRP', chain: 'XRPL',
                         balance: xrpBalance, issuer: 'Native', logo: LOGOS.XRP
                     });
 
                     // Live Token Trustlines
                     try {
-                        const linesInfo = await client.request({ command: "account_lines", account: cleanAddress, ledger_index: "validated" });
+                        const linesInfo = await client.request({ command: "account_lines", account: cleanAddress, ledger_index: "current" });
                         for (const line of linesInfo.result.lines) {
                             if (parseFloat(line.balance) === 0) continue;
 
@@ -77,24 +110,28 @@ async function executeMultiChainScout(address) {
                                     name: assetName, symbol: assetTicker, ticker: assetTicker, chain: 'XRPL',
                                     balance: rawBal, issuer: line.account, logo: assetLogo
                                 });
+                                
+                                // 🦅 UNIVERSAL DB SYNC: Instantly updates MongoDB for BOTH SGC and SGCSH
+                                await persistLiveBalanceToDb('XRPL', assetTicker, cleanAddress, rawBal);
                             }
                         }
                     } catch (e) { console.log("ℹ️ No custom token lines mapped on XRPL."); }
 
-                    // Scrape live native peer-to-peer ledger history directly from the node
+                    // Scrape live native peer-to-peer ledger history directly from the node (Safeguarded)
                     try {
                         const txHistory = await client.request({ command: "account_tx", account: cleanAddress, limit: 20 });
-                        if (txHistory.result.transactions) {
+                        if (txHistory.result && txHistory.result.transactions) {
                             txHistory.result.transactions.forEach(item => {
-                                const tx = item.tx;
-                                if (tx.TransactionType === "Payment") {
+                                const tx = item.tx || item.transaction;
+                                if (tx && tx.TransactionType === "Payment") {
                                     const isSend = tx.Account === cleanAddress;
-                                    const rawAmount = typeof tx.Amount === 'string' ? xrpl.dropsToXrp(tx.Amount) : tx.Amount.value;
-                                    let tokenTicker = typeof tx.Amount === 'string' ? 'XRP' : tx.Amount.currency;
+                                    const rawAmount = typeof tx.Amount === 'string' ? xrpl.dropsToXrp(tx.Amount) : (tx.Amount?.value || '0');
+                                    let tokenTicker = typeof tx.Amount === 'string' ? 'XRP' : (tx.Amount?.currency || 'XRP');
                                     if (tokenTicker === 'SGH' || tokenTicker === 'SEAGULLCASH') tokenTicker = 'SGCSH';
                                     if (tokenTicker === 'SEAGULLCOIN') tokenTicker = 'SGC';
                                     discoveredTransactions.push({
-                                        hash: tx.hash, uetr: 'N/A (NATIVE BASE LAYER)',
+                                        hash: tx.hash || item.hash || 'UNKNOWN-HASH',
+                                        uetr: 'N/A (NATIVE BASE LAYER)',
                                         type: isSend ? 'SEND' : 'RECEIVE',
                                         intent: isSend ? 'TRANSFER OUT' : 'TRANSFER IN',
                                         chain: 'XRPL', messageType: 'NATIVE_ONCHAIN_TRANSFER', amount: String(rawAmount), currency: tokenTicker,
@@ -125,9 +162,13 @@ async function executeMultiChainScout(address) {
                         if (bal.asset_type === 'native') {
                             scoutReport.push({ name: 'XLM', symbol: 'XLM', ticker: 'XLM', chain: 'STELLAR', balance: parseFloat(bal.balance).toFixed(4), issuer: 'Native', logo: LOGOS.XLM });
                         } else if (codeNormalized === 'SEAGULLCASH' || codeNormalized === 'SGCSH' || bal.asset_issuer === 'GBC2VA3YMAIVB3A77VNRPKMQI3RAPD') {
-                            scoutReport.push({ name: 'SeagullCash', symbol: 'SGCSH', ticker: 'SGCSH', chain: 'STELLAR', balance: parseFloat(bal.balance).toFixed(4), issuer: bal.asset_issuer || 'GBC2VA3YMAIVB3A77VNRPKMQI3RAPD', logo: LOGOS.SGCSH });
+                            let bVal = parseFloat(bal.balance).toFixed(4);
+                            scoutReport.push({ name: 'SeagullCash', symbol: 'SGCSH', ticker: 'SGCSH', chain: 'STELLAR', balance: bVal, issuer: bal.asset_issuer || 'GBC2VA3YMAIVB3A77VNRPKMQI3RAPD', logo: LOGOS.SGCSH });
+                            await persistLiveBalanceToDb('STELLAR', 'SGCSH', cleanAddress, bVal);
                         } else if (codeNormalized === 'SEAGULLCOIN' || codeNormalized === 'SGC') {
-                            scoutReport.push({ name: 'SeagullCoin', symbol: 'SGC', ticker: 'SGC', chain: 'STELLAR', balance: parseFloat(bal.balance).toFixed(4), issuer: bal.asset_issuer, logo: LOGOS.SGC });
+                            let bVal = parseFloat(bal.balance).toFixed(4);
+                            scoutReport.push({ name: 'SeagullCoin', symbol: 'SGC', ticker: 'SGC', chain: 'STELLAR', balance: bVal, issuer: bal.asset_issuer, logo: LOGOS.SGC });
+                            await persistLiveBalanceToDb('STELLAR', 'SGC', cleanAddress, bVal);
                         }
                     }
 
@@ -138,7 +179,6 @@ async function executeMultiChainScout(address) {
                             const historyData = await historyRes.json();
                             historyData._embedded.records.forEach(op => {
                                 if (op.type === 'payment') {
-                                    // 🦅 1. FILTER OUT NOISE: Skip microscopic/dust transactions that round to 0
                                     if (parseFloat(op.amount) < 0.01) return;
 
                                     const isSend = op.from === cleanAddress;
@@ -146,7 +186,6 @@ async function executeMultiChainScout(address) {
                                     if (tokenTicker === 'SEAGULLCASH') tokenTicker = 'SGCSH';
                                     if (tokenTicker === 'SEAGULLCOIN') tokenTicker = 'SGC';
 
-                                    // 🦅 2. STRICT CURRENCY CHECK: Only load transactions for specific assets
                                     const allowedCurrencies = ['XLM', 'SGC', 'SGCSH'];
                                     if (!allowedCurrencies.includes(tokenTicker)) return;
 
@@ -187,7 +226,9 @@ async function executeMultiChainScout(address) {
                         if (hbarData.balance.tokens && Array.isArray(hbarData.balance.tokens)) {
                             for (const token of hbarData.balance.tokens) {
                                 if (token.token_id === "0.0.3115556") {
-                                    scoutReport.push({ name: 'SeagullCash', symbol: 'SGCSH', ticker: 'SGCSH', chain: 'HEDERA', balance: (parseInt(token.balance) / 1000000).toFixed(4), issuer: token.token_id, logo: LOGOS.SGCSH });
+                                    let hCashBal = (parseInt(token.balance) / 1000000).toFixed(4);
+                                    scoutReport.push({ name: 'SeagullCash', symbol: 'SGCSH', ticker: 'SGCSH', chain: 'HEDERA', balance: hCashBal, issuer: token.token_id, logo: LOGOS.SGCSH });
+                                    await persistLiveBalanceToDb('HEDERA', 'SGCSH', cleanAddress, hCashBal);
                                 }
                             }
                         }
@@ -229,12 +270,18 @@ async function executeMultiChainScout(address) {
                             if (nConfig.contracts.SGC) {
                                 const contract = new ethers.Contract(nConfig.contracts.SGC, erc20Abi, provider);
                                 const sgcBal = ethers.formatUnits(await contract.balanceOf(evmSearchAddress), 18);
-                                if (parseFloat(sgcBal) > 0) scoutReport.push({ name: 'SeagullCoin', symbol: 'SGC', ticker: 'SGC', chain: chain, balance: sgcBal, issuer: nConfig.contracts.SGC, logo: LOGOS.SGC });
+                                if (parseFloat(sgcBal) > 0) {
+                                    scoutReport.push({ name: 'SeagullCoin', symbol: 'SGC', ticker: 'SGC', chain: chain, balance: sgcBal, issuer: nConfig.contracts.SGC, logo: LOGOS.SGC });
+                                    await persistLiveBalanceToDb(chain, 'SGC', evmSearchAddress, sgcBal);
+                                }
                             }
                             if (nConfig.contracts.SGCSH) {
                                 const contract = new ethers.Contract(nConfig.contracts.SGCSH, erc20Abi, provider);
                                 const sghBal = ethers.formatUnits(await contract.balanceOf(evmSearchAddress), 6);
-                                if (parseFloat(sghBal) > 0) scoutReport.push({ name: 'SeagullCash', symbol: 'SGCSH', ticker: 'SGCSH', chain: chain, balance: sghBal, issuer: nConfig.contracts.SGCSH, logo: LOGOS.SGCSH });
+                                if (parseFloat(sghBal) > 0) {
+                                    scoutReport.push({ name: 'SeagullCash', symbol: 'SGCSH', ticker: 'SGCSH', chain: chain, balance: sghBal, issuer: nConfig.contracts.SGCSH, logo: LOGOS.SGCSH });
+                                    await persistLiveBalanceToDb(chain, 'SGCSH', evmSearchAddress, sghBal);
+                                }
                             }
                         }
                     } catch (e) { /* Soft failover proxy bypass */ }
@@ -248,15 +295,13 @@ async function executeMultiChainScout(address) {
     // 2. ENGINE PHASE B: HIGH-INTELLIGENCE ISO INTERBANK MESSAGE INGESTION
     // =============================================================
     try {
-        // 🦅 FIXED: Now strictly pointing to the live 'iso_messages' bridge output!
         const rawIsoRecords = await mongoose.connection.db.collection('iso_messages')
             .find({
                 $or: [
                     { sender: cleanAddress }, { receiver: cleanAddress },
                     { debtorAccount: cleanAddress }, { creditorAccount: cleanAddress },
                     { sender: evmSearchAddress }, { receiver: evmSearchAddress },
-                    { debtorAccount: evmSearchAddress }, { creditorAccount: evmSearchAddress },
-                    { remittanceInfo: new RegExp(cleanAddress, 'i') }
+                    { debtorAccount: evmSearchAddress }, { creditorAccount: evmSearchAddress }
                 ]
             })
             .sort({ timestamp: -1 }).limit(40).toArray();
@@ -333,19 +378,20 @@ async function executeMultiChainScout(address) {
     } catch (e) { console.warn("⚠️ System internal logs step bypassed."); }
 
     // =============================================================
-    // 4. ENGINE PHASE D: REAL ECOSYSTEM RICHLIST (STATE-BASED HOLDINGS)
+    // 4. ENGINE PHASE D: SCALABLE ECOSYSTEM RICHLIST (PARALLEL FETCH & INDEXED)
     // =============================================================
     let richlistMetrics = { sgcTopBalances: [], sgcshTopBalances: [] };
     try {
-        // 🏛️ TRACK 1: SEAGULLCOIN (SGC) MULTI-CHAIN UNIFICATION (Top 100)
-        const xrplSgc = await getTopBalances('XRPL', 'SGC', 100);
-        const xdcSgc = await getTopBalances('XDC', 'SGC', 100);
-        const flareSgc = await getTopBalances('FLARE', 'SGC', 100);
+        const [xrplSgc, xdcSgc, flareSgc] = await Promise.all([
+            getTopBalances('XRPL', 'SGC', 100),
+            getTopBalances('XDC', 'SGC', 100),
+            getTopBalances('FLARE', 'SGC', 100)
+        ]);
 
         let masterSgcPool = [
-            ...xrplSgc.map(u => ({ wallet: u.walletAddress, balance: parseFloat(u.balance || 0), chain: 'XRPL' })),
-            ...xdcSgc.map(u => ({ wallet: u.walletAddress, balance: parseFloat(u.balance || 0), chain: 'XDC' })),
-            ...flareSgc.map(u => ({ wallet: u.walletAddress, balance: parseFloat(u.balance || 0), chain: 'FLARE' }))
+            ...xrplSgc.map(u => ({ wallet: u.walletAddress || u.wallet, balance: parseFloat(u.balance || 0), chain: 'XRPL' })),
+            ...xdcSgc.map(u => ({ wallet: u.walletAddress || u.wallet, balance: parseFloat(u.balance || 0), chain: 'XDC' })),
+            ...flareSgc.map(u => ({ wallet: u.walletAddress || u.wallet, balance: parseFloat(u.balance || 0), chain: 'FLARE' }))
         ];
 
         masterSgcPool.sort((a, b) => b.balance - a.balance);
@@ -356,15 +402,16 @@ async function executeMultiChainScout(address) {
             chain: u.chain
         }));
 
-        // 🏛️ TRACK 2: SEAGULLCASH (SGCSH) MULTI-CHAIN UNIFICATION (Top 100)
-        const xrplCash = await getTopBalances('XRPL', 'SGCSH', 100);
-        const hederaCash = await getTopBalances('HEDERA', 'SGCSH', 100);
-        const stellarCash = await getTopBalances('STELLAR', 'SGCSH', 100);
+        const [xrplCash, hederaCash, stellarCash] = await Promise.all([
+            getTopBalances('XRPL', 'SGCSH', 100),
+            getTopBalances('HEDERA', 'SGCSH', 100),
+            getTopBalances('STELLAR', 'SGCSH', 100)
+        ]);
 
         let masterCashPool = [
-            ...xrplCash.map(u => ({ wallet: u.walletAddress, balance: parseFloat(u.balance || 0), chain: 'XRPL' })),
-            ...hederaCash.map(u => ({ wallet: u.walletAddress, balance: parseFloat(u.balance || 0), chain: 'HEDERA' })),
-            ...stellarCash.map(u => ({ wallet: u.walletAddress, balance: parseFloat(u.balance || 0), chain: 'STELLAR' }))                                 
+            ...xrplCash.map(u => ({ wallet: u.walletAddress || u.wallet, balance: parseFloat(u.balance || 0), chain: 'XRPL' })),
+            ...hederaCash.map(u => ({ wallet: u.walletAddress || u.wallet, balance: parseFloat(u.balance || 0), chain: 'HEDERA' })),
+            ...stellarCash.map(u => ({ wallet: u.walletAddress || u.wallet, balance: parseFloat(u.balance || 0), chain: 'STELLAR' }))
         ];
 
         masterCashPool.sort((a, b) => b.balance - a.balance);
@@ -403,4 +450,3 @@ async function executeMultiChainScout(address) {
 }
 
 module.exports = { executeMultiChainScout };
-

@@ -1,5 +1,5 @@
 require('dotenv').config();
-const StellarSdk = require('stellar-sdk');
+const StellarSdk = require('@stellar/stellar-sdk');
 
 async function openTrust() {
     // 1. Connect to Public Network

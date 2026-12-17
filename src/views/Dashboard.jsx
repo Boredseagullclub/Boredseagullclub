@@ -7,23 +7,24 @@ import NFTUtility from '../components/NFTUtility';
 const Dashboard = ({ userAddress, isStandalone }) => {
   const [balances, setBalances] = useState([]);
   const [kycStatus, setKycStatus] = useState('TIER_0_UNVERIFIED');
+  const [userRole, setUserRole] = useState('USER'); // 🦅 1. Add userRole state
   const [loading, setLoading] = useState(true);
   const [showKycModal, setShowKycModal] = useState(false);
 
-  // 1. Strict isolation: Read sovereign_local ONLY. 
-  // If it's "Unknown Vault" or missing, it evaluates to empty string instead of pulling a cross-chain ID.
+  // 1. Strict isolation: Read sovereign_local ONLY.
   const storedEvm = localStorage.getItem('sovereign_local');
   const cleanEvmAddress = (storedEvm && storedEvm !== 'Unknown Vault') ? storedEvm : (userAddress || '');
 
-  // 2. Network-specific caches kept entirely separate
+  // 2. Network-specific public address caches
   const cachedXrpl = localStorage.getItem('cached_xrpl_address') || '';
   const cachedStellar = localStorage.getItem('cached_stellar_address') || '';
 
-  const displayAddress = (storedEvm === 'Unknown Vault') 
-    ? 'Unknown Vault' 
+  const displayAddress = (storedEvm === 'Unknown Vault')
+    ? 'Unknown Vault'
     : (cleanEvmAddress.length > 25 ? `${cleanEvmAddress.slice(0, 6)}...${cleanEvmAddress.slice(-4)}` : (cleanEvmAddress || 'GUEST_MODE'));
 
-  const mnemonic = localStorage.getItem('secret') || localStorage.getItem('seagull_mnemonic');
+  // 🛡️ SECURITY FIX: Read secrets exclusively from volatile sessionStorage (never localStorage)
+  const volatileMnemonic = sessionStorage.getItem('secret') || sessionStorage.getItem('seagull_mnemonic');
 
   useEffect(() => {
     const fetchBalancesAndCompliance = async () => {
@@ -32,7 +33,8 @@ const Dashboard = ({ userAddress, isStandalone }) => {
         return;
       }
 
-      const savedKyc = localStorage.getItem(`kyc_status_${cleanEvmAddress}`);
+      // 🛡️ SECURITY FIX: Check volatile sessionStorage for KYC status instead of localStorage
+      const savedKyc = sessionStorage.getItem(`kyc_status_${cleanEvmAddress}`);
       if (savedKyc) {
         setKycStatus(savedKyc);
       }
@@ -50,7 +52,11 @@ const Dashboard = ({ userAddress, isStandalone }) => {
         if (resProfile.data && resProfile.data.success) {
           if (resProfile.data.kycStatus !== 'TIER_0_UNVERIFIED') {
             setKycStatus(resProfile.data.kycStatus);
-            localStorage.setItem(`kyc_status_${cleanEvmAddress}`, resProfile.data.kycStatus);
+            sessionStorage.setItem(`kyc_status_${cleanEvmAddress}`, resProfile.data.kycStatus);
+          }
+          // 🦅 2. Extract and set userRole from backend profile response
+          if (resProfile.data.user?.role) {
+            setUserRole(resProfile.data.user.role);
           }
         }
       } catch (err) {
@@ -81,7 +87,7 @@ const Dashboard = ({ userAddress, isStandalone }) => {
                     </span>
                   ) : kycStatus === 'TIER_2_INSTITUTIONAL' ? (
                     <span style={{ color: '#ffcc00', border: '1px solid #ffcc00', padding: '2px 8px', borderRadius: '4px', fontSize: '10px', fontWeight: 'bold' }}>
-                      👥 TIER 2 PUBLIC
+                      👥 TIER 2 INSTITUTIONAL
                     </span>
                   ) : (
                     <span
@@ -116,8 +122,9 @@ const Dashboard = ({ userAddress, isStandalone }) => {
           <div className="w-full max-w-lg">
             <BridgeWidget
               userAddress={cleanEvmAddress}
-              userMnemonic={mnemonic}
+              userMnemonic={volatileMnemonic}
               balances={balances}
+              setBalances={setBalances}
               userWallets={{
                 evm: cleanEvmAddress,
                 xrpl: cachedXrpl,
@@ -125,6 +132,7 @@ const Dashboard = ({ userAddress, isStandalone }) => {
                 stellar: cachedStellar
               }}
               kycStatus={kycStatus}
+              userRole={userRole} // 🦅 3. Pass userRole down into BridgeWidget
             />
           </div>
         )}
@@ -136,7 +144,7 @@ const Dashboard = ({ userAddress, isStandalone }) => {
           targetTier="TIER_2_INSTITUTIONAL"
           onVerificationSuccess={(registration) => {
             setKycStatus("TIER_2_INSTITUTIONAL");
-            localStorage.setItem(`kyc_status_${cleanEvmAddress}`, "TIER_2_INSTITUTIONAL");
+            sessionStorage.setItem(`kyc_status_${cleanEvmAddress}`, "TIER_2_INSTITUTIONAL");
             setShowKycModal(false);
           }}
           onClose={() => setShowKycModal(false)}

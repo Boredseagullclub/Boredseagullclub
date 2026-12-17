@@ -8,7 +8,7 @@ services:
       - "5000:5000"
     environment:
       - NODE_ENV=production
-      - MONGO_URI=mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/seagull?replicaSet=rs0&authSource=admin
+      - MONGO_URI=${MONGO_URI}
     depends_on:
       mongo:
         condition: service_healthy
@@ -21,7 +21,7 @@ services:
     command: node workers/confirmationWorker.js
     environment:
       - NODE_ENV=production
-      - MONGO_URI=mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/seagull?replicaSet=rs0&authSource=admin
+      - MONGO_URI=${MONGO_URI}
     depends_on:
       mongo:
         condition: service_healthy
@@ -34,7 +34,7 @@ services:
     command: node workers/depositWorker.js
     environment:
       - NODE_ENV=production
-      - MONGO_URI=mongodb://${MONGO_ROOT_USER}:${MONGO_ROOT_PASSWORD}@mongo:27017/seagull?replicaSet=rs0&authSource=admin
+      - MONGO_URI=${MONGO_URI}
     depends_on:
       mongo:
         condition: service_healthy

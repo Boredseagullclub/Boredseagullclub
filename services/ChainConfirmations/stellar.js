@@ -1,5 +1,5 @@
 // services/ChainConfirmations/stellar.js
-const StellarSdk = require('stellar-sdk');
+const StellarSdk = require('@stellar/stellar-sdk');
 const Decimal = require('decimal.js');
 const logger = require('../../logger');
 

@@ -1,5 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import * as xrpl from 'xrpl';
+import CryptoJS from 'crypto-js';
+import { DIRECT_NFT_OVERRIDES } from './nftRegistry';
 
 // 🦅 Master Collection Definition
 const COLLECTION_REGISTRY = [
@@ -12,6 +14,45 @@ const COLLECTION_REGISTRY = [
   { name: 'HERON', issuer: 'rKoREYA3cFXPbAUtfj1Y2duMMymuWpuNDE', taxon: 1, yieldAmount: 1, label: 'Heron Asset' },
   { name: 'SEAGULLVERSE', issuer: 'rnCVggVUH7F76JBKNEEASZB8QahfYzc6fT', taxon: 2, yieldAmount: 10, label: 'Seagullverse Base' }
 ];
+
+const XRPL_NODES = [
+  'wss://xrplcluster.com',
+  'wss://s1-clio.ripple.com',
+  'wss://s2-clio.ripple.com',
+  'wss://s1.ripple.com',
+  'wss://s2.ripple.com'
+];
+
+const BACKEND_NODES = [
+  'https://seagull-xlm.xyz',
+  'https://backup-node.seagull-xlm.xyz',
+  'https://decentralized-worker.seagull.workers.dev'
+];
+
+async function fetchWithBackendRedundancy(endpointPath, options = {}) {
+  for (const baseUrl of BACKEND_NODES) {
+    try {
+      const res = await fetch(`${baseUrl}${endpointPath}`, options);
+      if (res.ok) return res;
+    } catch (err) {
+      console.warn(`⚠️ Backend node failed for ${baseUrl}, shifting to redundant region...`);
+    }
+  }
+  throw new Error("All redundant backend synchronization nodes failed.");
+}
+
+async function connectWithNodeFallback() {
+  for (const nodeUrl of XRPL_NODES) {
+    try {
+      const client = new xrpl.Client(nodeUrl);
+      await client.connect();
+      return client;
+    } catch (err) {
+      console.warn(`⚠️ Node connection failed for ${nodeUrl}, trying next fallback...`);
+    }
+  }
+  throw new Error("All production XRPL nodes failed to connect.");
+}
 
 const STAKING_DESTINATION = 'rL9qvc9KhW7fX6eYtiw8a5HUEtYzGTYZcf';
 const SEAGULL_COIN_HEX = '53656167756C6C436F696E000000000000000000';
@@ -29,33 +70,95 @@ const isGatewayBanned = (gwName) => {
   return true;
 };
 
-// ⚡ MAXIMUM OVERKILL GATEWAY POOL
+// 🔎 CASE-INSENSITIVE REGISTRY LOOKUP MAP (Built once in memory)
+const NORMALIZED_OVERRIDES = (() => {
+  const map = {};
+  if (typeof DIRECT_NFT_OVERRIDES === 'object' && DIRECT_NFT_OVERRIDES !== null) {
+    Object.keys(DIRECT_NFT_OVERRIDES).forEach(k => {
+      map[k.toLowerCase()] = DIRECT_NFT_OVERRIDES[k];
+    });
+  }
+  return map;
+})();
+
+const getOverrideForNft = (nftId) => {
+  if (!nftId) return null;
+  return DIRECT_NFT_OVERRIDES?.[nftId] || NORMALIZED_OVERRIDES[String(nftId).toLowerCase()] || null;
+};
+
+// =========================================================================
+// 🔥 EXACT IPFS LOADING LOGIC PULLED DIRECTLY FROM MARKETPLACE
+// =========================================================================
+const initDB = () => {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open('SeagullMediaVault', 1);
+    request.onupgradeneeded = (e) => {
+      e.target.result.createObjectStore('nft_blobs');
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject('IndexedDB failed to open');
+  });
+};
+
+const getVaultImage = async (nftId) => {
+  try {
+    const cachedUrl = localStorage.getItem(`btc_market_img_${nftId}`) ||
+                      localStorage.getItem(`btc_market_img_${String(nftId).toLowerCase()}`) ||
+                      localStorage.getItem(`btc_market_img_${String(nftId).toUpperCase()}`);
+    if (cachedUrl && !cachedUrl.includes('bithomp.com')) {
+      return cachedUrl;
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
+};
+
+const saveToVault = async (nftId, url) => {
+  try {
+    localStorage.setItem(`btc_market_img_${nftId}`, url);
+    const currentState = localStorage.getItem(`btc_nft_state_${nftId}`);
+    if (currentState) {
+      const parsed = JSON.parse(currentState);
+      parsed.src = url;
+      localStorage.setItem(`btc_nft_state_${nftId}`, JSON.stringify(parsed));
+    }
+  } catch (e) {}
+};
+
 const getOrderedGatewayUrls = (ipfsUri) => {
   if (!ipfsUri) return [];
   let cleanUri = String(ipfsUri).trim().replace(/\0/g, '');
-  if (cleanUri.startsWith('http')) return [{ name: 'direct', url: cleanUri }];
-  let cleanPath = cleanUri.replace(/^ipfs:\/\//i, '').replace(/^ipfs\//i, '').replace(/^\/ipfs\//i, '');
-  const firstSlashIndex = cleanPath.indexOf('/');
-  let rootHash = firstSlashIndex === -1 ? cleanPath : cleanPath.slice(0, firstSlashIndex);
-  const remainingRoute = firstSlashIndex === -1 ? '' : cleanPath.slice(firstSlashIndex);
 
-  rootHash = rootHash.replace(/^ipfs:\/\//i, '').replace(/^ipfs/i, '');
-  const pool = [
-    { name: 'bithomp_cdn', url: `https://cdn.bithomp.com/image/${rootHash}${remainingRoute}` },
-    { name: 'ipfs_io', url: `https://ipfs.io/ipfs/${rootHash}${remainingRoute}` },
-    { name: 'gateway_ipfs', url: `https://gateway.ipfs.io/ipfs/${rootHash}${remainingRoute}` },
-    { name: 'cloudflare', url: `https://cloudflare-ipfs.com/ipfs/${rootHash}${remainingRoute}` },
-    { name: 'pinata_public', url: `https://gateway.pinata.cloud/ipfs/${rootHash}${remainingRoute}` },
-    { name: 'nftstorage', url: remainingRoute ? `https://${rootHash}.ipfs.nftstorage.link${remainingRoute}` : `https://ipfs.io/ipfs/${rootHash}` },
-    { name: 'w3s', url: remainingRoute ? `https://${rootHash}.ipfs.w3s.link${remainingRoute}` : `https://gateway.pinata.cloud/ipfs/${rootHash}` },
-    { name: 'dweb', url: remainingRoute ? `https://${rootHash}.ipfs.dweb.link${remainingRoute}` : `https://ipfs.io/ipfs/${rootHash}` },
-    { name: 'fleek', url: `https://ipfs.fleek.co/ipfs/${rootHash}${remainingRoute}` },
-    { name: 'cors_proxy', url: `https://corsproxy.io/?https://ipfs.io/ipfs/${rootHash}${remainingRoute}` }
-  ];
+  let pool = [];
+  const cidMatch = cleanUri.match(/(Qm[1-9A-HJ-NP-Za-km-z]{44}|baf[a-z0-9]{56})(.*)/i);
+
+  if (cidMatch) {
+    const rootHash = cidMatch[1];
+    let remainingRoute = '';
+
+    if (cidMatch[2]) {
+      const slashIdx = cidMatch[2].indexOf('/');
+      if (slashIdx !== -1) {
+        remainingRoute = cidMatch[2].substring(slashIdx);
+      }
+    }
+
+    let cleanPath = rootHash + remainingRoute;
+    const backupFileName = cleanPath.replace(/\//g, '_').replace(/\./g, '_') + '.gif';
+
+    pool = [
+      { name: 'fast_local_cache', url: `https://seagull-xlm.xyz/seagull-assets/gif-backups/${backupFileName}` },
+      { name: 'sovereign_local', url: `https://seagull-xlm.xyz/ipfs/${cleanPath}` }
+    ];
+  } else {
+    pool = [{ name: 'direct', url: cleanUri }];
+  }
 
   const activePool = pool.filter(gw => !isGatewayBanned(gw.name));
   return activePool.length > 0 ? activePool : pool;
 };
+// =========================================================================
 
 const decodeHexUri = (str) => {
   if (!str) return '';
@@ -78,48 +181,194 @@ const getSequenceFromNftId = (nftId) => {
   try { return parseInt(nftId.slice(-8), 16); } catch (e) { return null; }
 };
 
-const deeplyFindMediaUrl = (obj) => {
-  if (!obj) return '';
-  if (typeof obj === 'string') {
-    const trimmed = obj.trim();
-    if (trimmed.startsWith('ipfs://') || trimmed.startsWith('http://') || trimmed.startsWith('https://') || /^(Qm[1-9A-HJ-NP-Za-km-z]{44}|bafy[a-z0-9]{55})/i.test(trimmed)) {
-      return trimmed;
-    }
-    return '';
-  }
-  if (Array.isArray(obj)) {
-    for (let item of obj) {
-      const found = deeplyFindMediaUrl(item);
-      if (found) return found;
-    }
-  } else if (typeof obj === 'object') {
-    const primaryKeys = ['animation', 'image', 'video', 'animation_url', 'imageUrl', 'file', 'uri', 'url', 'image_url'];
-    for (let k of primaryKeys) {
-      if (obj[k] && typeof obj[k] === 'string') return obj[k].trim();
-    }
-    for (let k in obj) {
-      const found = deeplyFindMediaUrl(obj[k]);
-      if (found) return found;
-    }
-  }
-  return '';
-};
+async function simulateAndVerifyTransaction(client, tx, expectedDestination) {
+  try {
+    const prepared = await client.autofill(tx);
+    const destAccountCheck = await client.request({
+      command: 'account_info',
+      account: expectedDestination
+    });
 
-// 🖼 ===================== CARD COMPONENT =====================
-const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotification }) => {
+    if (!destAccountCheck?.result?.account_data) {
+      throw new Error("Simulation Failed: Target destination account does not exist on the XRPL ledger.");
+    }
+
+    return prepared;
+  } catch (err) {
+    throw new Error(`Transaction pre-flight simulation failed: ${err.message}`);
+  }
+}
+
+// =========================================================================
+// 🔥 EXACT THUMBNAIL COMPONENT PULLED DIRECTLY FROM MARKETPLACE
+// =========================================================================
+const MEMORY_MEDIA_CACHE = new Map();
+
+// ⚡ LIGHTWEIGHT THUMBNAIL RENDERER (Matches Marketplace Performance)
+// 🚀 LIGHTWEIGHT DIRECT THUMBNAIL RENDERER (Bypasses IPFS, uses direct URLs like the marketplace)
+const ThumbnailImage = React.memo(({ alt, nftId }) => {
+  const [hasError, setHasError] = useState(false);
+
+  const activeSrc = useMemo(() => {
+    // 1. Direct Hardcoded Override (Images, GIFs, PNGs)
+    if (DIRECT_NFT_OVERRIDES && DIRECT_NFT_OVERRIDES[nftId]) {
+      const override = DIRECT_NFT_OVERRIDES[nftId];
+      const directImg = override.image || override.url || override.uri;
+      if (directImg && !directImg.startsWith('ipfs://')) {
+        return directImg;
+      }
+    }
+
+    // 2. Local Vault / Marketplace Cache
+    const cached = localStorage.getItem(`btc_market_img_${nftId}`) ||
+                   localStorage.getItem(`btc_market_img_${String(nftId).toLowerCase()}`) ||
+                   localStorage.getItem(`btc_market_img_${String(nftId).toUpperCase()}`);
+    if (cached && !cached.includes('bithomp.com')) {
+      return cached;
+    }
+
+    // 3. Fallback to override IPFS converted to direct https if needed
+    if (DIRECT_NFT_OVERRIDES && DIRECT_NFT_OVERRIDES[nftId]) {
+      const override = DIRECT_NFT_OVERRIDES[nftId];
+      const ipfsFallback = override.image || override.uri || override.url;
+      if (ipfsFallback && ipfsFallback.startsWith('ipfs://')) {
+        return ipfsFallback.replace('ipfs://', 'https://seagull-xlm.xyz/ipfs/');
+      }
+      return ipfsFallback;
+    }
+
+    return '';
+  }, [nftId]);
+
+  if (!activeSrc || hasError) {
+    return (
+      <div style={{ position: 'absolute', inset: 0, background: '#0a0a0a', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '4px' }}>
+        <span style={{ color: '#00d4ff', fontSize: '10px' }}>🦅</span>
+        <span style={{ color: '#666', fontSize: '8px', fontFamily: 'monospace' }}>SEAGULL VAULT</span>
+      </div>
+    );
+  }
+
+  const isVideo = /\.(mp4|webm|mov)(\?.*)?$/i.test(activeSrc);
+
+  if (isVideo) {
+    return (
+      <video
+        src={activeSrc}
+        autoPlay
+        loop
+        muted
+        playsInline
+        onError={() => setHasError(true)}
+        style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', objectFit: 'cover', border: 'none' }}
+      />
+    );
+  }
+
+  return (
+    <img
+      src={activeSrc}
+      alt={alt || "Asset"}
+      loading="eager"
+      decoding="async"
+      onLoad={() => {
+        if (activeSrc && !activeSrc.includes('bithomp.com')) {
+          localStorage.setItem(`btc_market_img_${nftId}`, activeSrc);
+        }
+      }}
+      onError={() => setHasError(true)}
+      style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', objectFit: 'cover', border: 'none' }}
+    />
+  );
+});
+
+
+
+// ⚡ INVISIBLE BACKGROUND PRE-LOADER (Exact from Marketplace)
+const GlobalAssetPreloader = React.memo(({ allListings }) => {
+  useEffect(() => {
+    if (!allListings || allListings.length === 0) return;
+
+    const timer = setTimeout(() => {
+      allListings.forEach(item => {
+        const override = getOverrideForNft(item.id);
+        const rawUrl = override?.image || override?.uri || override?.url || item.image || item.uri || item.url || decodeHexUri(item.URI || item.URIHex);
+        if (rawUrl) {
+          const gateways = getOrderedGatewayUrls(rawUrl);
+          const fastLocalUrl = gateways[0]?.url;
+
+          if (fastLocalUrl && fastLocalUrl.includes('gif-backups')) {
+            const img = new Image();
+            img.src = fastLocalUrl;
+          }
+        }
+      });
+    }, 500);
+
+    return () => clearTimeout(timer);
+  }, [allListings]);
+
+  return null;
+});
+
+// ⚡ RIGID SYNCHRONIZED GRID (Exact from Marketplace)
+const SynchronizedGrid = ({ children, pageKey }) => {
+  return (
+    <div
+      key={pageKey}
+      style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))',
+        gap: '12px',
+        width: '100%',
+        contain: 'layout style',
+        contentVisibility: 'visible',
+        transform: 'translateZ(0)'
+      }}
+    >
+      {children}
+    </div>
+  );
+};
+// =========================================================================
+
+
+// 🖼 ===================== NFT CARD COMPONENT =====================
+const NFTCard = React.memo(({ nft, onClaim, onInitiateStake, onUnstake, showNotification }) => {
+  const nftId = String(nft.id || nft.nft_id || nft.NFTokenID || '').trim();
+  const override = getOverrideForNft(nftId) || {};
+
+  const [persistedState] = useState(() => {
+    try {
+      const saved = localStorage.getItem(`btc_nft_state_${nftId}`) ||
+                    localStorage.getItem(`btc_nft_state_${nftId.toLowerCase()}`) ||
+                    localStorage.getItem(`btc_nft_state_${nftId.toUpperCase()}`);
+      if (saved) return JSON.parse(saved);
+    } catch (e) {}
+    return null;
+  });
+
   const [isStaked, setIsStaked] = useState(nft.isStaked || false);
-  const [imageWaterfalls, setImageWaterfalls] = useState([]);
-  const [fallbackIndex, setFallbackIndex] = useState(0);
-  const [metadataName, setMetadataName] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [errorMsg, setErrorMsg] = useState('');
+  const [imageWaterfalls, setImageWaterfalls] = useState(persistedState?.src ? [persistedState.src] : []);
+  const [fallbackIndex] = useState(0);
+
+  const metadataName = override.name || persistedState?.name || nft.label;
 
   const [secondsElapsed, setSecondsElapsed] = useState(0);
   const [actionLoading, setActionLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState('');
 
-  const nftId = String(nft.id || nft.nft_id || nft.NFTokenID || '').trim();
-  const sequenceNum = nft.sequenceNum !== undefined ? nft.sequenceNum : getSequenceFromNftId(nftId);
+  useEffect(() => {
+    let isMounted = true;
+    async function checkVault() {
+      const blobUrl = await getVaultImage(nftId);
+      if (blobUrl && isMounted) {
+        setImageWaterfalls([blobUrl]);
+      }
+    }
+    checkVault();
+    return () => { isMounted = false; };
+  }, [nftId]);
 
   useEffect(() => {
     let timer;
@@ -129,7 +378,6 @@ const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotifica
         const diffInSeconds = Math.max(0, Math.floor((Date.now() - stakingRecordTime) / 1000));
         setSecondsElapsed(diffInSeconds);
       };
-
       updateElapsed();
       timer = setInterval(updateElapsed, 1000);
     } else {
@@ -141,187 +389,18 @@ const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotifica
   const dailyYield = Number(nft.yieldAmount || 0);
   const earnedRewards = ((dailyYield / 86400) * secondsElapsed).toFixed(4);
 
-  useEffect(() => {
-    let isMounted = true;
-
-    async function fetchMetadata() {
-      try {
-        setLoading(true);
-        setErrorMsg('');
-        setFallbackIndex(0);
-
-        if (isMounted) {
-          let defaultName = (sequenceNum !== null && nft.displayName !== 'MANSIONS') ? `${nft.label} #${sequenceNum}` : nft.label;
-          setMetadataName(defaultName);
-        }
-
-        const cachedAsset = localStorage.getItem(`btc_nft_${nftId}`);
-        if (cachedAsset) {
-          const parsed = JSON.parse(cachedAsset);
-          if (parsed.src) {
-            if (isMounted) {
-              setMetadataName(parsed.name);
-              setImageWaterfalls([parsed.src]);
-              setLoading(false);
-              return;
-            }
-          }
-        }
-
-        let rawUrisToTry = [];
-        const localUriCandidate = nft.uri || nft.URI || nft.URIHex || nft.url;
-        if (localUriCandidate) {
-          const decodedLocal = decodeHexUri(localUriCandidate);
-          if (decodedLocal && !rawUrisToTry.includes(decodedLocal)) {
-            rawUrisToTry.push(decodedLocal);
-          }
-        }
-
-        await new Promise(resolve => setTimeout(resolve, index * 250));
-
-        let networkUri = '';
-        if (!networkUri) {
-          try {
-            const response = await fetch(`https://api.xrpscan.com/api/v1/nft/${nftId}`);
-            if (response.ok) {
-              const data = await response.json();
-              networkUri = data.uri || data.URI || (data.meta && data.meta.uri) || data.URITokenURI || '';
-            }
-          } catch (e) {}
-        }
-
-        networkUri = decodeHexUri(networkUri);
-        if (networkUri && !rawUrisToTry.includes(networkUri)) {
-          rawUrisToTry.push(networkUri);
-        }
-
-        if (sequenceNum !== null && nft.displayName !== 'MANSIONS') {
-          const sequencedCollections = ['GENESIS', '2ND_EDITION', '3RD_EDITION', 'HERON'];
-          if (sequencedCollections.includes(nft.displayName)) {
-            for (let baseUri of [...rawUrisToTry]) {
-              const cleanedBase = baseUri.replace(/\/+$/, '');
-              const variants = [
-                `${cleanedBase}/${sequenceNum}.json`,
-                `${cleanedBase}/${String(sequenceNum).padStart(3, '0')}.json`,
-                `${cleanedBase}/${String(sequenceNum).padStart(4, '0')}.json`
-              ];
-
-              for (const sequencedJson of variants) {
-                if (!rawUrisToTry.includes(sequencedJson)) {
-                  rawUrisToTry.unshift(sequencedJson);
-                }
-              }
-            }
-          }
-        }
-
-        let metaJson = null;
-        let finalMediaUrl = '';
-
-        for (const currentTargetUri of rawUrisToTry) {
-          if (!currentTargetUri || currentTargetUri.toLowerCase() === 'unspecified') continue;
-
-          const manifestGateways = getOrderedGatewayUrls(currentTargetUri);
-          for (const gw of manifestGateways) {
-            try {
-              const controller = new AbortController();
-              const tId = setTimeout(() => controller.abort(), 4000);
-
-              const metaRes = await fetch(gw.url, { signal: controller.signal });
-              clearTimeout(tId);
-
-              if (metaRes.ok) {
-                const contentType = metaRes.headers.get('content-type') || '';
-                if (contentType.includes('image/') || contentType.includes('video/')) {
-                  finalMediaUrl = currentTargetUri;
-                  break;
-                }
-                const textData = await metaRes.text();
-                if (textData.trim().startsWith('<')) {
-                  throw new Error("Gateway returned HTML instead of data");
-                }
-
-                try {
-                  metaJson = JSON.parse(textData);
-                  break;
-                } catch (e) {
-                  if (!currentTargetUri.toLowerCase().endsWith('.json')) {
-                    finalMediaUrl = currentTargetUri;
-                    break;
-                  }
-                }
-              } else {
-                banGateway(gw.name);
-              }
-            } catch (e) {
-              banGateway(gw.name);
-            }
-          }
-          if (metaJson) {
-            finalMediaUrl = deeplyFindMediaUrl(metaJson);
-            if (finalMediaUrl) break;
-          } else if (finalMediaUrl) {
-            break;
-          }
-        }
-
-        if (!finalMediaUrl) {
-          if (isMounted) {
-            setErrorMsg('UNRESOLVED MEDIA');
-            setLoading(false);
-          }
-          return;
-        }
-
-        if (isMounted) {
-          const parsedName = (metaJson && metaJson.name) ? metaJson.name : (sequenceNum !== null && nft.displayName !== 'MANSIONS' ? `${nft.label} #${sequenceNum}` : nft.label);
-          setMetadataName(parsedName);
-          setImageWaterfalls(getOrderedGatewayUrls(finalMediaUrl));
-          setLoading(false);
-        }
-      } catch (err) {
-        if (isMounted) {
-          setErrorMsg(err.message || 'UNRESOLVED MEDIA');
-          setLoading(false);
-        }
-      }
-    }
-
-    if (nftId) fetchMetadata();
-    return () => { isMounted = false; };
-  }, [nftId, nft.label, sequenceNum, nft.displayName, index, nft.uri, nft.URI, nft.URIHex, nft.url]);
-
-  const handleImageError = () => {
-    if (imageWaterfalls[fallbackIndex]) {
-      const activeStrategy = imageWaterfalls[fallbackIndex];
-      if (activeStrategy.name) banGateway(activeStrategy.name);
-    }
-
-    if (fallbackIndex < imageWaterfalls.length - 1) {
-      setFallbackIndex(prev => prev + 1);
-    } else {
-      setErrorMsg('UNRESOLVED MEDIA');
-    }
-  };
-
-  const handleImageLoadSuccess = () => {
-    const currentUrl = imageWaterfalls[fallbackIndex]?.url || imageWaterfalls[fallbackIndex];
-    if (currentUrl && metadataName) {
-      const cachePayload = { name: metadataName, src: currentUrl };
-      localStorage.setItem(`btc_nft_${nftId}`, JSON.stringify(cachePayload));
-    }
-  };
-
   const handleStakeAction = async () => {
     try {
       setActionLoading(true);
-      setStatusMessage('SUBMITTING OFFER...');
+      setStatusMessage('SUBMITTING OFFER (60s)...');
 
       let timeLeft = 60;
       const countdownInterval = setInterval(() => {
         timeLeft -= 1;
         if (timeLeft > 0) {
           setStatusMessage(`PROCESSING (${timeLeft}s)...`);
+        } else {
+          setStatusMessage('FAILED (TIMEOUT)');
         }
       }, 1000);
 
@@ -331,8 +410,8 @@ const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotifica
         nftObject: nft
       });
 
-      const timerPromise = new Promise(resolve => setTimeout(resolve, 60000));
-      await Promise.all([stakePromise, timerPromise]);
+      const timerPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Transaction processing timed out after 60 seconds.')), 60000));
+      await Promise.race([stakePromise, timerPromise]);
 
       clearInterval(countdownInterval);
       setIsStaked(true);
@@ -340,6 +419,8 @@ const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotifica
       showNotification('SUCCESS', 'NFT successfully staked on-chain!');
     } catch (err) {
       console.error("Stake failed:", err);
+      setStatusMessage('FAILED (TIMEOUT)');
+      await new Promise(r => setTimeout(r, 2000));
       setStatusMessage('');
       showNotification('ERROR', `Stake failed: ${err.message}`);
     } finally {
@@ -350,18 +431,31 @@ const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotifica
   const handleUnstakeAction = async () => {
     try {
       setActionLoading(true);
-      setStatusMessage('WITHDRAWING...');
+      setStatusMessage('WITHDRAWING (60s)...');
 
-      if (onUnstake) {
-        await onUnstake({ nftId, earnedRewards, currencyHex: SEAGULL_COIN_HEX });
-      }
+      let timeLeft = 60;
+      const countdownInterval = setInterval(() => {
+        timeLeft -= 1;
+        if (timeLeft > 0) {
+          setStatusMessage(`WITHDRAWING (${timeLeft}s)...`);
+        } else {
+          setStatusMessage('FAILED (TIMEOUT)');
+        }
+      }, 1000);
 
+      const unstakePromise = onUnstake({ nftId, earnedRewards, currencyHex: SEAGULL_COIN_HEX });
+      const timerPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Unstake request timed out after 60 seconds.')), 60000));
+      await Promise.race([unstakePromise, timerPromise]);
+
+      clearInterval(countdownInterval);
       setIsStaked(false);
       setSecondsElapsed(0);
       setStatusMessage('');
       showNotification('SUCCESS', 'NFT successfully unstaked and SeagullCash Rewards delivered!');
     } catch (err) {
       console.error("Unstake failed:", err);
+      setStatusMessage('FAILED (TIMEOUT)');
+      await new Promise(r => setTimeout(r, 2000));
       setStatusMessage('');
       showNotification('ERROR', `Unstake failed: ${err.message}`);
     } finally {
@@ -372,17 +466,30 @@ const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotifica
   const handleClaimAction = async () => {
     try {
       setActionLoading(true);
-      setStatusMessage('CLAIMING...');
+      setStatusMessage('CLAIMING (60s)...');
 
-      if (onClaim) {
-        await onClaim({ nftId, earnedRewards, currencyHex: SEAGULL_COIN_HEX });
-      }
+      let timeLeft = 60;
+      const countdownInterval = setInterval(() => {
+        timeLeft -= 1;
+        if (timeLeft > 0) {
+          setStatusMessage(`CLAIMING (${timeLeft}s)...`);
+        } else {
+          setStatusMessage('FAILED (TIMEOUT)');
+        }
+      }, 1000);
 
+      const claimPromise = onClaim({ nftId, earnedRewards, currencyHex: SEAGULL_COIN_HEX });
+      const timerPromise = new Promise((_, reject) => setTimeout(() => reject(new Error('Claim request timed out after 60 seconds.')), 60000));
+      await Promise.race([claimPromise, timerPromise]);
+
+      clearInterval(countdownInterval);
       setSecondsElapsed(0);
       setStatusMessage('');
       showNotification('SUCCESS', `Successfully claimed ${earnedRewards} SGH!`);
     } catch (err) {
       console.error("Claim failed:", err);
+      setStatusMessage('FAILED (TIMEOUT)');
+      await new Promise(r => setTimeout(r, 2000));
       setStatusMessage('');
       showNotification('ERROR', `Claim failed: ${err.message}`);
     } finally {
@@ -391,6 +498,7 @@ const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotifica
   };
 
   const currentImgSrc = imageWaterfalls[fallbackIndex]?.url || imageWaterfalls[fallbackIndex];
+  const resolvedIpfsProp = override.image || override.uri || override.url || currentImgSrc || decodeHexUri(nft.uri || nft.URI || nft.URIHex || nft.url);
 
   return (
     <div style={{
@@ -414,45 +522,37 @@ const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotifica
       )}
 
       <div style={{
-        width: '100%', paddingTop: '100%', position: 'relative', borderRadius: '10px',
-        overflow: 'hidden', background: '#050505', border: isStaked ? '1px solid #00ffcc' : '1px solid #111'
+        width: '100%',
+        aspectRatio: '1 / 1',
+        position: 'relative',
+        borderRadius: '10px',
+        overflow: 'hidden',
+        background: '#0d0d0d',
+        border: isStaked ? '1px solid #00ffcc' : '1px solid #111',
+        transform: 'translateZ(0)'
       }}>
-        {loading && (
-          <div style={{
-            position: 'absolute', top: 0, left: 0, width: '100%', height: '100%',
-            display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '8px', color: '#666', fontFamily: 'monospace'
-          }}>
-            RESOLVING MEDIA...
-          </div>
-        )}
-        {!loading && currentImgSrc && !errorMsg && (
-          <img
-            src={currentImgSrc}
-            alt={metadataName || nft.label}
-            loading="lazy"
-            onError={handleImageError}
-            onLoad={handleImageLoadSuccess}
-            style={{ position: 'absolute', top: 0, left: 0, width: '100%', height: '100%', objectFit: 'cover' }}
-          />
-        )}
-        {!loading && errorMsg && (
-          <div style={{
-            position: 'absolute', top: 0, left: 0, width: '100%', height: '100%',
-            padding: '10px', boxSizing: 'border-box', display: 'flex', flexDirection: 'column',
-            alignItems: 'center', justifyContent: 'center', background: '#111', border: '1px dashed #333'
-          }}>
-            <div style={{ fontSize: '24px', fontWeight: '900', color: '#444', marginBottom: '4px' }}>?</div>
-            <div style={{ fontSize: '7px', color: '#666', fontFamily: 'monospace', textAlign: 'center' }}>ASSET UNAVAILABLE</div>
-          </div>
-        )}
+        <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}>
+          <ThumbnailImage nftId={nftId} ipfsUri={resolvedIpfsProp} alt={metadataName || nft.label} />
+        </div>
       </div>
 
       <div style={{ marginTop: '8px' }}>
         <h4 style={{ margin: '0 0 2px 0', fontSize: '11px', fontWeight: '900', color: '#fff', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-          {metadataName || (sequenceNum !== null && nft.displayName !== 'MANSIONS' ? `${nft.label} #${sequenceNum}` : nft.label) || 'Seagull Asset'}
+          {metadataName || nft.label}
         </h4>
         <p style={{ margin: '0 0 2px 0', fontSize: '8px', color: '#444', fontFamily: 'monospace' }}>Taxon: {nft.taxon}</p>
         <p style={{ margin: '0 0 4px 0', fontSize: '10px', color: '#00ffcc', fontWeight: 'bold' }}>⚡ {nft.yieldAmount} SGH/day</p>
+
+        {(() => {
+          if (!resolvedIpfsProp) return null;
+          const gateways = getOrderedGatewayUrls(resolvedIpfsProp);
+          const ipfsLink = gateways[0]?.url || resolvedIpfsProp;
+          return (
+            <a href={ipfsLink} target="_blank" rel="noopener noreferrer" style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', margin: '0 0 6px 0', fontSize: '8px', color: '#888', textDecoration: 'none', fontFamily: 'monospace', borderBottom: '1px solid #333', paddingBottom: '2px' }}>
+              <span>🔗</span> VIEW RAW IPFS
+            </a>
+          );
+        })()}
 
         {!isStaked && (
           <div style={{
@@ -476,7 +576,7 @@ const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotifica
               onClick={handleStakeAction}
               disabled={actionLoading}
               style={{
-                width: '100%', padding: '6px 0', background: '#00d4ff', color: '#000', border: 'none',
+                width: '100%', padding: '6px 0', background: statusMessage.includes('FAILED') ? '#ff3366' : '#00d4ff', color: '#000', border: 'none',
                 borderRadius: '8px', fontSize: '9px', fontWeight: '900', cursor: actionLoading ? 'wait' : 'pointer',
                 opacity: actionLoading ? 0.7 : 1
               }}
@@ -489,7 +589,7 @@ const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotifica
                 onClick={handleClaimAction}
                 disabled={actionLoading}
                 style={{
-                  width: '100%', padding: '6px 0', background: '#fff', color: '#000', border: 'none',
+                  width: '100%', padding: '6px 0', background: statusMessage.includes('FAILED') ? '#ff3366' : '#fff', color: '#000', border: 'none',
                   borderRadius: '8px', fontSize: '9px', fontWeight: '900', cursor: actionLoading ? 'wait' : 'pointer',
                   opacity: actionLoading ? 0.7 : 1
                 }}
@@ -513,37 +613,56 @@ const NFTCard = ({ nft, index, onClaim, onInitiateStake, onUnstake, showNotifica
       </div>
     </div>
   );
-};
+});
 
-// 🏛 ===================== GALLERY RECONCILER =====================
+// 🏛 ===================== GALLERY RECONCILER WITH PAGINATION =====================
 const NFTGallery = ({ holdings = [], stakedHoldings = [], onClaim, onInitiateStake, onUnstake, showNotification }) => {
   const [activeTab, setActiveTab] = useState('ALL');
+  const [currentPage, setCurrentPage] = useState(1);
+  const ITEMS_PER_PAGE = 20;
 
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [activeTab]);
+
+  // Exact Old Version mapNft that showed all hundreds of NFTs
   const mapNft = (nft, forcedStakedState) => {
     if (!nft) return null;
-    const nftIssuerLower = String(nft.issuer || nft.Issuer || '').trim().toLowerCase();
-    let rawTaxon = nft.taxon ?? nft.NFTokenTaxon;
-    const nftTaxonNormalized = rawTaxon !== undefined && rawTaxon !== null ? parseInt(rawTaxon, 10) : null;
+    const resolvedId = String(nft.id || nft.nft_id || nft.NFTokenID || nft.nftId || '').trim();
+    if (!resolvedId || resolvedId.length !== 64) return null;
+
+    let trueIssuer = '';
+    let trueTaxon = null;
+    try {
+      const parsed = xrpl.parseNFTokenID(resolvedId);
+      trueIssuer = parsed.Issuer.toLowerCase();
+      trueTaxon = parsed.Taxon;
+    } catch (e) {
+      trueIssuer = String(nft.issuer || nft.Issuer || '').trim().toLowerCase();
+      let rawTaxon = nft.taxon ?? nft.NFTokenTaxon;
+      trueTaxon = rawTaxon !== undefined && rawTaxon !== null ? parseInt(rawTaxon, 10) : null;
+    }
 
     const match = COLLECTION_REGISTRY.find(c => {
-      const issuerMatch = c.issuer.toLowerCase() === nftIssuerLower;
-      if (!issuerMatch) return false;
+      if (c.issuer.toLowerCase() !== trueIssuer) return false;
       const targetTaxon = parseInt(c.taxon, 10);
       if (targetTaxon === 0) {
-        return nftTaxonNormalized === 0 || nftTaxonNormalized === null || isNaN(nftTaxonNormalized);
+        return trueTaxon === 0 || trueTaxon === null || isNaN(trueTaxon);
       }
-      return nftTaxonNormalized === targetTaxon;
+      return trueTaxon === targetTaxon;
     });
 
     if (!match) return null;
-    const resolvedId = nft.id || nft.nft_id || nft.NFTokenID;
+
     const derivedSeq = getSequenceFromNftId(resolvedId);
+    const override = getOverrideForNft(resolvedId) || {};
 
     return {
       ...nft,
+      ...override,
       id: resolvedId,
-      issuer: nftIssuerLower,
-      taxon: nftTaxonNormalized === null ? parseInt(match.taxon, 10) : nftTaxonNormalized,
+      issuer: trueIssuer,
+      taxon: trueTaxon,
       displayName: match.name,
       yieldAmount: match.yieldAmount,
       label: match.label,
@@ -555,17 +674,24 @@ const NFTGallery = ({ holdings = [], stakedHoldings = [], onClaim, onInitiateSta
 
   const validMappedHoldings = holdings.map(n => mapNft(n, false)).filter(Boolean);
   const validMappedStaked = stakedHoldings.map(n => mapNft(n, true)).filter(Boolean);
+  const allListings = useMemo(() => [...validMappedHoldings, ...validMappedStaked], [holdings, stakedHoldings]);
 
-  const uniqueCollectionsInWallet = Array.from(new Set([...validMappedHoldings, ...validMappedStaked].map(n => n.displayName)));
+  const uniqueCollectionsInWallet = Array.from(new Set(allListings.map(n => n.displayName)));
   const tabNames = ['ALL', '🔒 CURRENT STAKES', ...uniqueCollectionsInWallet];
-  const displayedHoldings = activeTab === '🔒 CURRENT STAKES'
+
+  const rawFilteredHoldings = activeTab === '🔒 CURRENT STAKES'
     ? validMappedStaked
     : activeTab === 'ALL'
     ? validMappedHoldings
     : validMappedHoldings.filter(n => n.displayName === activeTab);
 
+  const totalPages = Math.ceil(rawFilteredHoldings.length / ITEMS_PER_PAGE) || 1;
+  const paginatedHoldings = rawFilteredHoldings.slice((currentPage - 1) * ITEMS_PER_PAGE, currentPage * ITEMS_PER_PAGE);
+
   return (
     <div style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'sans-serif' }}>
+      <GlobalAssetPreloader allListings={allListings} />
+
       <div style={{
         display: 'flex', gap: '8px', overflowX: 'auto', paddingBottom: '12px', marginBottom: '20px',
         scrollbarWidth: 'none'
@@ -601,44 +727,134 @@ const NFTGallery = ({ holdings = [], stakedHoldings = [], onClaim, onInitiateSta
           );
         })}
       </div>
-      {displayedHoldings.length === 0 ? (
+
+      {paginatedHoldings.length === 0 ? (
         <div style={{ padding: '40px 0', textAlign: 'center', borderTop: '1px solid #111' }}>
           <p style={{ fontSize: '13px', color: '#444', margin: 0 }}>
             {activeTab === '🔒 CURRENT STAKES' ? 'No active staked assets found in your vault.' : 'No recognized treasury assets found.'}
           </p>
         </div>
       ) : (
-        <div style={{
-          display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(140px, 1fr))', gap: '12px', width: '100%'
-        }}>
-          {displayedHoldings.map((nft, idx) => (
-            <NFTCard key={nft.id || idx} index={idx} nft={nft} onClaim={onClaim} onInitiateStake={onInitiateStake} onUnstake={onUnstake} showNotification={showNotification} />
-          ))}
-        </div>
+        <>
+          <SynchronizedGrid pageKey={`${currentPage}-${activeTab}`}>
+            {paginatedHoldings.map((nft) => (
+              <NFTCard key={nft.id} nft={nft} onClaim={onClaim} onInitiateStake={onInitiateStake} onUnstake={onUnstake} showNotification={showNotification} />
+            ))}
+          </SynchronizedGrid>
+
+          {totalPages > 1 && (
+            <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '15px', marginTop: '30px', fontFamily: 'monospace' }}>
+              <button
+                onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
+                disabled={currentPage === 1}
+                style={{
+                  padding: '8px 16px', background: currentPage === 1 ? '#111' : '#00d4ff', color: currentPage === 1 ? '#444' : '#000',
+                  border: 'none', borderRadius: '8px', fontSize: '10px', fontWeight: '900', cursor: currentPage === 1 ? 'not-allowed' : 'pointer'
+                }}
+              >
+                PREV
+              </button>
+              <span style={{ fontSize: '11px', color: '#888' }}>
+                PAGE {currentPage} OF {totalPages}
+              </span>
+              <button
+                onClick={() => setCurrentPage(p => Math.min(p + 1, totalPages))}
+                disabled={currentPage === totalPages}
+                style={{
+                  padding: '8px 16px', background: currentPage === totalPages ? '#111' : '#00d4ff', color: currentPage === totalPages ? '#444' : '#000',
+                  border: 'none', borderRadius: '8px', fontSize: '10px', fontWeight: '900', cursor: currentPage === totalPages ? 'not-allowed' : 'pointer'
+                }}
+              >
+                NEXT
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
 };
 
-// 🖼 ===================== WRAPPER ROUTE COMPONENT ===================== 
-
+// 🖼 ===================== WRAPPER ROUTE COMPONENT (NFTUTILITY) =====================
 const NFTUtility = ({ userAddress }) => {
+  const [showPasswordModal, setShowPasswordModal] = useState(false);
+  const [vaultPassword, setVaultPassword] = useState("");
+  const [passwordError, setPasswordError] = useState("");
+  const [pendingAction, setPendingAction] = useState(null);
+  const [hasBiometrics, setHasBiometrics] = useState(false);
+
+  useEffect(() => {
+    if (window.PublicKeyCredential) {
+      PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()
+        .then(setHasBiometrics)
+        .catch(() => setHasBiometrics(false));
+    }
+  }, []);
+
+  const getPrfSalt = () => {
+    const salt = new Uint8Array(32);
+    salt.set(new TextEncoder().encode("seagull_vault_static_salt_000000"));
+    return salt;
+  };
+
+  const authenticateBiometricVault = async () => {
+    const credentialIdB64 = localStorage.getItem('webauthn_credential_id');
+    if (!credentialIdB64) {
+      throw new Error("No hardware credential bound to this device.");
+    }
+
+    const rawId = Uint8Array.from(atob(credentialIdB64), c => c.charCodeAt(0));
+    const challenge = window.crypto.getRandomValues(new Uint8Array(32));
+
+    const options = {
+      publicKey: {
+        challenge,
+        timeout: 60000,
+        allowCredentials: [{
+          id: rawId,
+          type: 'public-key',
+          transports: ['internal']
+        }],
+        userVerification: 'required',
+        extensions: {
+          prf: {
+            eval: {
+              first: getPrfSalt()
+            }
+          }
+        }
+      }
+    };
+
+    const assertion = await navigator.credentials.get(options);
+    const extensionResults = assertion.getClientExtensionResults();
+
+    if (!extensionResults.prf || !extensionResults.prf.results?.first) {
+      throw new Error("Hardware authenticator failed to evaluate PRF extension.");
+    }
+
+    const prfBytes = new Uint8Array(extensionResults.prf.results.first);
+    return Array.from(prfBytes).map(b => b.toString(16).padStart(2, '0')).join('');
+  };
+
   const getStorageAddress = () => {
     if (userAddress && userAddress !== 'GUEST_MODE') return userAddress;
-    const mnemonic = localStorage.getItem('secret');
-    if (mnemonic) {
-      try {
-        const wallet = xrpl.Wallet.fromMnemonic(mnemonic);
-        if (wallet && wallet.address) return wallet.address;
-      } catch (e) {}
-    }
     return localStorage.getItem('cached_xrpl_address') || localStorage.getItem('sovereign_local') || 'GUEST_MODE';
   };
 
   const resolvedAddress = getStorageAddress();
-  const [holdings, setHoldings] = useState([]);
-  
-  // 🔒 Initialize with localStorage first
+
+  const [holdings, setHoldings] = useState(() => {
+    const targetAddr = getStorageAddress();
+    if (!targetAddr || targetAddr === 'GUEST_MODE') return [];
+    try {
+      const savedHoldings = localStorage.getItem(`btc_holdings_cache_${targetAddr}`);
+      return savedHoldings ? JSON.parse(savedHoldings) : [];
+    } catch (e) {
+      return [];
+    }
+  });
+
   const [stakedHoldings, setStakedHoldings] = useState(() => {
     const targetAddr = getStorageAddress();
     if (!targetAddr || targetAddr === 'GUEST_MODE') return [];
@@ -650,202 +866,116 @@ const NFTUtility = ({ userAddress }) => {
     }
   });
 
-  // Sync stakes synchronously to local state and storage, and async to MongoDB backup in background
-    const savePersistentStakes = (updatedStakes) => {
+  const [loading, setLoading] = useState(() => holdings.length === 0 && stakedHoldings.length === 0);
+  const [notification, setNotification] = useState(null);
+
+  const savePersistentStakes = (updatedStakes) => {
     setStakedHoldings(updatedStakes);
     const activeAddr = getStorageAddress();
-    
     if (activeAddr && activeAddr !== 'GUEST_MODE') {
-      // 1. Local cache backup (instant)
       localStorage.setItem(`btc_staked_tokens_${activeAddr}`, JSON.stringify(updatedStakes));
+      window.dispatchEvent(new Event('seagull_stakes_updated'));
 
-      // 2. MongoDB cloud backup
-      fetch('/api/vault/sync-stakes', {
+      fetchWithBackendRedundancy('/api/vault/sync-stakes', {
         method: 'POST',
-        headers: { 
+        headers: {
           'Content-Type': 'application/json',
-          'X-Wallet-Address': activeAddr // 👈 Added missing auth header
+          'X-Wallet-Address': activeAddr
         },
         body: JSON.stringify({ userAddress: activeAddr, stakedHoldings: updatedStakes })
-      }).then(res => {
-        if (!res.ok) console.error("Database sync rejected. Status:", res.status);
-      }).catch(err => {
-        console.error("Failed to sync stakes to MongoDB backup:", err);
-      });
+      }).catch(err => console.error("Failed to sync stakes:", err));
     }
   };
 
-
-  // Fetch from MongoDB backup on mount/address change if local storage is empty
   useEffect(() => {
-    let isMounted = true;
-    async function syncCloudStakes() {
-      const activeAddr = getStorageAddress();
-      if (!activeAddr || activeAddr === 'GUEST_MODE') return;
-
-      try {
-        const res = await fetch(`/api/vault/stakes/${activeAddr}`);
-        const data = await res.json();
-        if (isMounted && data.success && data.stakedHoldings && data.stakedHoldings.length > 0) {
-          const localSaved = JSON.parse(localStorage.getItem(`btc_staked_tokens_${activeAddr}`) || '[]');
-          if (localSaved.length === 0) {
-            setStakedHoldings(data.stakedHoldings);
-            localStorage.setItem(`btc_staked_tokens_${activeAddr}`, JSON.stringify(data.stakedHoldings));
-          }
-        }
-      } catch (err) {
-        console.error("Failed to fetch cloud stakes backup:", err);
+    const syncStakesFromExplorer = () => {
+      const targetAddr = getStorageAddress();
+      if (targetAddr && targetAddr !== 'GUEST_MODE') {
+        try {
+          const saved = localStorage.getItem(`btc_staked_tokens_${targetAddr}`);
+          if (saved) setStakedHoldings(JSON.parse(saved));
+        } catch(e){}
       }
-    }
-
-    syncCloudStakes();
-    return () => { isMounted = false; };
-  }, [resolvedAddress]);
-
-  const handleInitiateStake = async ({ nftId, destination, nftObject }) => {
-    const mnemonic = localStorage.getItem('secret');
-    if (!mnemonic) throw new Error("No wallet seed found");
-
-    const wallet = xrpl.Wallet.fromMnemonic(mnemonic);
-    const client = new xrpl.Client('wss://xrplcluster.com');
-    await client.connect();
-
-    try {
-      const tx = {
-        TransactionType: "NFTokenCreateOffer",
-        Account: wallet.address,
-        NFTokenID: nftId,
-        Destination: destination,
-        Amount: "0",
-        Flags: 1
-      };
-      const prepared = await client.autofill(tx);
-      const signed = wallet.sign(prepared);
-      const result = await client.submitAndWait(signed.tx_blob);
-      console.log("NFT Staked On-Chain:", result);
-
-      const targetNft = holdings.find(n => (n.id || n.nft_id || n.NFTokenID) === nftId) || nftObject;
-      if (targetNft) {
-        const nextHoldings = holdings.filter(n => (n.id || n.nft_id || n.NFTokenID) !== nftId);
-        const stakedPayload = { ...targetNft, stakedAt: Date.now() };
-        const nextStaked = [...stakedHoldings, stakedPayload];
-        setHoldings(nextHoldings);
-        savePersistentStakes(nextStaked);
-      }
-
-      return result;
-    } finally {
-      await client.disconnect();
-    }
-  };
-
-  const handleUnstake = async ({ nftId, earnedRewards, currencyHex }) => {
-    try {
-      const activeAddr = getStorageAddress();
-      const response = await fetch('/api/unstake', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Wallet-Address': activeAddr || 'GUEST_MODE'
-        },
-        body: JSON.stringify({
-          nftId: nftId,
-          userAddress: activeAddr,
-          earnedRewards: earnedRewards
-        })
-      });
-
-      const data = await response.json();
-      if (!response.ok || !data.success) {
-        throw new Error(data.error || 'Server failed to process unstake offer.');
-      }
-
-      console.log("NFT Unstaked and Vault Return Offer Created via Backend:", data.result);
-
-      const releasedNft = stakedHoldings.find(n => (n.id || n.nft_id || n.NFTokenID) === nftId);
-      const nextStaked = stakedHoldings.filter(n => (n.id || n.nft_id || n.NFTokenID) !== nftId);
-      const nextHoldings = releasedNft ? [...holdings, releasedNft] : holdings;
-
-      setHoldings(nextHoldings);
-      savePersistentStakes(nextStaked);
-
-      return data.result;
-    } catch (err) {
-      console.error("Unstake request failed:", err);
-      throw err;
-    }
-  };
-
-  const handleClaim = async ({ nftId, earnedRewards, currencyHex }) => {
-    try {
-      const activeAddr = getStorageAddress();
-      const response = await fetch('/api/claim', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Wallet-Address': activeAddr || 'GUEST_MODE'
-        },
-        body: JSON.stringify({
-          userAddress: activeAddr,
-          earnedRewards: earnedRewards,
-          currencyHex: currencyHex
-        })
-      });
-
-      const data = await response.json();
-      if (!response.ok || !data.success) {
-        throw new Error(data.error || 'Server failed to process claim payout.');
-      }
-
-      console.log("Claim payout successful:", data.txHash);
-
-      const nextStaked = stakedHoldings.map(n => {
-        if ((n.id || n.nft_id || n.NFTokenID) === nftId) {
-          return { ...n, stakedAt: Date.now() };
-        }
-        return n;
-      });
-      savePersistentStakes(nextStaked);
-
-      return data;
-    } catch (err) {
-      console.error("Claim request failed:", err);
-      throw err;
-    }
-  };
+    };
+    window.addEventListener('seagull_stakes_updated', syncStakesFromExplorer);
+    window.addEventListener('storage', syncStakesFromExplorer);
+    return () => {
+      window.removeEventListener('seagull_stakes_updated', syncStakesFromExplorer);
+      window.removeEventListener('storage', syncStakesFromExplorer);
+    };
+  }, []);
 
   useEffect(() => {
     let isMounted = true;
     async function fetchHoldings() {
       const activeAddr = getStorageAddress();
       if (!activeAddr || activeAddr === 'GUEST_MODE') {
-        setLoading(false);
+        if (isMounted) setLoading(false);
         return;
       }
       try {
-        setLoading(true);
-        const res = await fetch('https://xrplcluster.com/', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            method: 'account_nfts',
-            params: [{ account: activeAddr }]
-          })
-        });
-        const data = await res.json();
+        let allNfts = [];
+        let marker = undefined;
+        const client = await connectWithNodeFallback();
+
+        try {
+          do {
+            const response = await client.request({
+              command: 'account_nfts',
+              account: activeAddr,
+              limit: 400,
+              marker: marker
+            });
+            const nfts = response?.result?.account_nfts || [];
+            allNfts = allNfts.concat(nfts);
+            marker = response?.result?.marker;
+          } while (marker);
+        } finally {
+          await client.disconnect();
+        }
 
         if (isMounted) {
-          const rawNfts = data?.result?.account_nfts || data?.account_nfts || [];
-          
           const currentSavedStakes = JSON.parse(localStorage.getItem(`btc_staked_tokens_${activeAddr}`) || '[]');
-          const stakedIds = new Set(currentSavedStakes.map(s => s.id || s.nft_id || s.NFTokenID));
-          const filteredHoldings = rawNfts.filter(n => !stakedIds.has(n.id || n.nft_id || n.NFTokenID));
+          const stakedIds = new Set(currentSavedStakes.map(s => s.id || s.nft_id || s.NFTokenID || s.nftId));
+          const filteredHoldings = allNfts.filter(n => !stakedIds.has(n.id || n.nft_id || n.NFTokenID || n.nftId));
 
           setHoldings(filteredHoldings);
+          setStakedHoldings(currentSavedStakes);
+          localStorage.setItem(`btc_holdings_cache_${activeAddr}`, JSON.stringify(filteredHoldings));
           setLoading(false);
+
+          const nftIdsToFetch = filteredHoldings.map(n => n.id || n.nft_id || n.NFTokenID || n.nftId);
+
+          if (nftIdsToFetch.length > 0) {
+            try {
+              const batchRes = await fetchWithBackendRedundancy('/api/nft-media/batch-cache', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'X-Wallet-Address': activeAddr
+                },
+                body: JSON.stringify({ nftIds: nftIdsToFetch })
+              });
+
+              if (batchRes.ok) {
+                const { data: mediaMap } = await batchRes.json();
+                Object.keys(mediaMap).forEach(id => {
+                  const item = mediaMap[id];
+                  if (item.imageUrl) {
+                    localStorage.setItem(`btc_market_img_${id}`, item.imageUrl);
+                    localStorage.setItem(`btc_nft_state_${id}`, JSON.stringify({
+                      name: item.name,
+                      src: item.imageUrl
+                    }));
+                  }
+                });
+              }
+            } catch (batchErr) {
+              console.warn("⚠️ Batch prefetch failed:", batchErr);
+            }
+          }
         }
       } catch (err) {
-        console.error("Failed to fetch account NFTs:", err);
         if (isMounted) setLoading(false);
       }
     }
@@ -854,8 +984,205 @@ const NFTUtility = ({ userAddress }) => {
     return () => { isMounted = false; };
   }, [resolvedAddress]);
 
-  const [loading, setLoading] = useState(true);
-  const [notification, setNotification] = useState(null);
+  const executeWithVaultCheck = async (actionCallback) => {
+    const credId = localStorage.getItem('webauthn_credential_id');
+    const bioVault = localStorage.getItem('encrypted_secret_bio');
+
+    if (hasBiometrics && credId && bioVault) {
+      try {
+        const derivedPrfKey = await authenticateBiometricVault();
+        const bytes = CryptoJS.AES.decrypt(bioVault, derivedPrfKey);
+        const decryptedMnemonic = bytes.toString(CryptoJS.enc.Utf8);
+
+        if (decryptedMnemonic && decryptedMnemonic.split(/\s+/).length >= 12) {
+          sessionStorage.setItem('encrypted_secret', CryptoJS.AES.encrypt(decryptedMnemonic, derivedPrfKey).toString());
+          return actionCallback(decryptedMnemonic);
+        }
+      } catch (bioErr) {}
+    }
+
+setPendingAction(() => actionCallback);
+    setPasswordError("");
+    setShowPasswordModal(true);
+  };
+
+  const handlePasswordSubmit = () => {
+    const rawSecret = sessionStorage.getItem('encrypted_secret') || localStorage.getItem('encrypted_secret_pwd');
+
+    if (!rawSecret) {
+      setPasswordError("⚠️ No active session vault found. Please log in again.");
+      return;
+    }
+
+    try {
+      const bytes = CryptoJS.AES.decrypt(rawSecret, vaultPassword);
+      const unlockedMnemonic = bytes.toString(CryptoJS.enc.Utf8);
+
+      if (!unlockedMnemonic || unlockedMnemonic.split(' ').length < 12) {
+        throw new Error("Invalid Vault Password.");
+      }
+
+      const sessionEncrypted = CryptoJS.AES.encrypt(unlockedMnemonic, vaultPassword).toString();
+      sessionStorage.setItem('encrypted_secret', sessionEncrypted);
+      localStorage.setItem('encrypted_secret_pwd', sessionEncrypted);
+
+      setShowPasswordModal(false);
+      setVaultPassword("");
+      setPasswordError("");
+
+      if (pendingAction) {
+        pendingAction(unlockedMnemonic);
+        setPendingAction(null);
+      }
+    } catch (e) {
+      setPasswordError("⚠️ Invalid Vault Password. Try again.");
+      setVaultPassword("");
+    }
+  };
+
+  const handleInitiateStake = async ({ nftId, destination, nftObject }) => {
+    return new Promise((resolve, reject) => {
+      executeWithVaultCheck(async (mnemonic) => {
+        try {
+          const wallet = xrpl.Wallet.fromMnemonic(mnemonic);
+          const client = await connectWithNodeFallback();
+          try {
+            const tx = {
+              TransactionType: "NFTokenCreateOffer",
+              Account: wallet.address,
+              NFTokenID: nftId,
+              Destination: destination,
+              Amount: "0",
+              Flags: 1
+            };
+            const prepared = await simulateAndVerifyTransaction(client, tx, destination);
+            const signed = wallet.sign(prepared);
+            const result = await client.submitAndWait(signed.tx_blob);
+
+            const targetNft = holdings.find(n => (n.id || n.nft_id || n.NFTokenID) === nftId) || nftObject;
+            if (targetNft) {
+              const nextHoldings = holdings.filter(n => (n.id || n.nft_id || n.NFTokenID) !== nftId);
+              const stakedPayload = { ...targetNft, stakedAt: Date.now() };
+              const nextStaked = [...stakedHoldings, stakedPayload];
+              setHoldings(nextHoldings);
+              savePersistentStakes(nextStaked);
+            }
+            resolve(result);
+          } finally {
+            await client.disconnect();
+          }
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+  };
+
+  const handleUnstake = async ({ nftId, earnedRewards }) => {
+    return new Promise((resolve, reject) => {
+      executeWithVaultCheck(async (mnemonic) => {
+        try {
+          const activeAddr = getStorageAddress();
+          const response = await fetchWithBackendRedundancy('/api/unstake', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Wallet-Address': activeAddr || 'GUEST_MODE'
+            },
+            body: JSON.stringify({
+              nftId: nftId,
+              userAddress: activeAddr,
+              earnedRewards: earnedRewards
+            })
+          });
+
+          const data = await response.json();
+          if (!response.ok || !data.success) {
+            throw new Error(data.error || 'Server failed to process unstake offer.');
+          }
+
+          const releasedNft = stakedHoldings.find(n => (n.id || n.nft_id || n.NFTokenID) === nftId);
+          const nextStaked = stakedHoldings.filter(n => (n.id || n.nft_id || n.NFTokenID) !== nftId);
+          const nextHoldings = releasedNft ? [...holdings, releasedNft] : holdings;
+
+          setHoldings(nextHoldings);
+          savePersistentStakes(nextStaked);
+          resolve(data.result);
+        } catch (err) {
+          reject(err);
+        }
+      });
+    });
+  };
+
+  const handleClaim = async ({ nftId, earnedRewards, currencyHex }) => {
+    return new Promise((resolve, reject) => {
+      executeWithVaultCheck(async (mnemonic) => {
+        try {
+          const activeAddr = getStorageAddress();
+          const client = await connectWithNodeFallback();
+          try {
+            const treasuryResponse = await client.request({
+              command: 'account_nfts',
+              account: STAKING_DESTINATION
+            });
+            const treasuryNfts = treasuryResponse?.result?.account_nfts || [];
+            const isEscrowedInTreasury = treasuryNfts.some(n => (n.nft_id || n.NFTokenID) === nftId);
+
+            if (!isEscrowedInTreasury) {
+              throw new Error("Validation Failed: Asset is not actively escrowed in the staking treasury wallet.");
+            }
+          } catch (ledgerErr) {
+            await client.disconnect();
+            throw new Error(`State verification failed: ${ledgerErr.message}`);
+          }
+          await client.disconnect();
+
+          const response = await fetchWithBackendRedundancy('/api/claim', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Wallet-Address': activeAddr || 'GUEST_MODE'
+            },
+            body: JSON.stringify({
+              userAddress: activeAddr,
+              earnedRewards: earnedRewards,
+              currencyHex: currencyHex,
+              nftId: nftId
+            })
+          });
+
+          const data = await response.json();
+          if (!response.ok || !data.success) {
+            throw new Error(data.error || 'Server failed to process claim payout.');
+          }
+
+          const nextStaked = stakedHoldings.map(n => {
+            if ((n.id || n.nft_id || n.NFTokenID) === nftId) {
+              return { ...n, stakedAt: Date.now() };
+            }
+            return n;
+          });
+          savePersistentStakes(nextStaked);
+          resolve(data);
+        } catch (err) {
+          if (err.message && err.message.includes("not actively escrowed")) {
+            const stuckNft = stakedHoldings.find(n => (n.id || n.nft_id || n.NFTokenID) === nftId);
+            if (stuckNft) {
+              const nextStaked = stakedHoldings.filter(n => (n.id || n.nft_id || n.NFTokenID) !== nftId);
+              const nextHoldings = !holdings.some(h => (h.id || h.nft_id || h.NFTokenID) === nftId)
+                ? [...holdings, stuckNft]
+                : holdings;
+
+              setHoldings(nextHoldings);
+              savePersistentStakes(nextStaked);
+            }
+          }
+          reject(err);
+        }
+      });
+    });
+  };
 
   const showNotification = (type, message) => {
     setNotification({ type, message });
@@ -883,7 +1210,6 @@ const NFTUtility = ({ userAddress }) => {
           ACTIVE ACCOUNT: {resolvedAddress}
         </p>
       </div>
-
       <NFTGallery
         holdings={holdings}
         stakedHoldings={stakedHoldings}
@@ -892,6 +1218,48 @@ const NFTUtility = ({ userAddress }) => {
         onClaim={handleClaim}
         showNotification={showNotification}
       />
+
+      {showPasswordModal && (
+        <div style={styles.modalOverlay}>
+          <div style={styles.modalContent}>
+            <h3 style={{ margin: '0 0 10px 0', color: '#00d4ff', fontStyle: 'italic', fontWeight: '900', letterSpacing: '1px' }}>
+              🔐 VAULT LOCKED
+            </h3>
+            <p style={{ fontSize: '11px', color: '#888', marginBottom: '20px', lineHeight: '1.4' }}>
+              Biometrics canceled or unavailable. Enter your Vault Password to authorize this transaction.
+            </p>
+            <input
+              type="password"
+              placeholder="Vault Password..."
+              value={vaultPassword}
+              onChange={(e) => { setVaultPassword(e.target.value); setPasswordError(""); }}
+              style={{
+                ...styles.modalInput,
+                borderColor: passwordError ? '#ff4444' : '#222'
+              }}
+            />
+            {passwordError && (
+              <div style={{ color: '#ff4444', fontSize: '10px', marginTop: '8px', fontWeight: 'bold', letterSpacing: '0.5px' }}>
+                {passwordError}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: '10px', marginTop: '25px' }}>
+              <button
+                onClick={() => { setShowPasswordModal(false); setVaultPassword(""); setPasswordError(""); setPendingAction(null); }}
+                style={styles.cancelBtn}
+              >
+                CANCEL
+              </button>
+              <button
+                onClick={handlePasswordSubmit}
+                style={styles.confirmBtn}
+              >
+                AUTHORIZE ACTION
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {notification && (
         <div style={{
@@ -938,7 +1306,13 @@ const NFTUtility = ({ userAddress }) => {
   );
 };
 
-
-
+const styles = {
+  modalOverlay: { position: 'fixed', top: 0, left: 0, width: '100%', height: '100%', background: 'rgba(0,0,0,0.85)', backdropFilter: 'blur(8px)', display: 'flex', justifyContent: 'center', alignItems: 'center', zIndex: 99999 },
+  modalContent: { background: '#0a0a0a', border: '1px solid #00d4ff', padding: '30px', borderRadius: '25px', width: '85%', maxWidth: '360px', textAlign: 'center', boxShadow: '0 15px 50px rgba(0, 212, 255, 0.15)' },
+  modalInput: { width: '100%', padding: '15px', background: '#000', border: '1px solid #222', color: '#00d4ff', borderRadius: '12px', fontSize: '14px', boxSizing: 'border-box', letterSpacing: '2px', textAlign: 'center', outline: 'none' },
+  cancelBtn: { flex: 1, padding: '14px', background: 'transparent', border: '1px solid #333', color: '#666', borderRadius: '12px', cursor: 'pointer', fontWeight: 'bold', fontSize: '11px', letterSpacing: '1px' },
+  confirmBtn: { flex: 1, padding: '14px', background: 'linear-gradient(45deg, #00d4ff, #00ffcc)', border: 'none', color: '#000', borderRadius: '12px', cursor: 'pointer', fontWeight: '900', fontSize: '11px', letterSpacing: '1px' }
+};
 
 export default NFTUtility;
+

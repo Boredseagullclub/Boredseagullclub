@@ -1,6 +1,32 @@
 const express = require('express');                                                               
 const router = express.Router();
 const mongoose = require('mongoose');                                                             
+const Redis = require('ioredis');
+const redis = new Redis(process.env.REDIS_URL || 'redis://localhost:6379');
+
+// ⚡ AI AGENT VELOCITY CIRCUIT BREAKER (Scoped for Slots)
+const agentVelocityLimiter = async (req, res, next) => {
+  const userId = req.body.userId || req.body.identifier || req.user?.id;
+  if (!userId) return next();
+
+  const isAiAgent = String(userId).startsWith('SGN-');
+  if (isAiAgent) {
+    const windowKey = `velocity:slot:${userId.toLowerCase()}`;
+    try {
+      const windowRequests = await redis.incr(windowKey);
+      if (windowRequests === 1) {
+        await redis.expire(windowKey, 60); // 1-minute sliding window
+      }
+
+      if (windowRequests > 10) {
+        return res.status(429).json({ success: false, message: 'AI Agent velocity threshold breached. Slot spinning throttled.' });
+      }
+    } catch (err) {
+      // Fail open on redis blips to protect user experience
+    }
+  }
+  next();
+};
 
 const TREASURY = {
   XRPL: 'rVKvTekTiqygS9qB27MPmsoDLyuD8PksF',
@@ -11,7 +37,7 @@ const TREASURY = {
 // 🎰 REMOVED: It is now physically impossible to roll this on a standard win.
 const SYMBOLS = ['🪽', '🌀', '🪙', '🚀', '𝕏'];
 
-router.post('/slot-spin', async (req, res) => {
+router.post('/slot-spin', agentVelocityLimiter, async (req, res) => {
   const { userId, chain, amount, txHash } = req.body;                                               
   const wager = parseFloat(amount);
   const targetChain = chain ? chain.toUpperCase() : '';                                           
@@ -37,7 +63,13 @@ router.post('/slot-spin', async (req, res) => {
   if (isEVM && !(userId.startsWith('0x') || userId.startsWith('xdc'))) {
     return res.status(400).json({ success: false, message: "Invalid EVM address format." });        
   }
-                                                                                                    
+     const db = mongoose.connection.db;
+
+  // 🛡️ REPLAY PROTECTION: Prevent txHash double-spending
+  const existingSpin = await db.collection('slot_spins').findOne({ txHash });
+  if (existingSpin) {
+    return res.status(400).json({ success: false, message: "🛑 Transaction hash already consumed for a spin." });
+  }                                                                                                    
   try {                                                                                               
     // --- THE DYNAMIC JACKPOT EDGE ---
     // Base odds: 1 in 10,000,000. 
@@ -93,21 +125,34 @@ router.post('/slot-spin', async (req, res) => {
       }                                                                                               
     }
 
+        // 🏛️ PERMANENT AUDIT TRAIL: Record all spins (Wins & Losses)
+    await db.collection('slot_spins').insertOne({
+      userId,
+      targetChain,
+      wager,
+      txHash,
+      outcomeType,
+      totalPayout,
+      reels: finalReels,
+      createdAt: new Date()
+    });
+
     if (outcomeType !== 'LOSS') {
-      await mongoose.connection.db.collection('payouts').insertOne({
-        sourceChain: targetChain,                                                                         
-        destinationAddress: userId,                                                                       
-        amount: totalPayout,                                                                              
-        isSovereignAsset: true,                                                                           
-        status: 'PENDING',
-        gameSource: 'SLOTS',                                                                              
-        wagerTxHash: txHash,                                                                              
-        createdAt: new Date()                                                                           
-      });                                                                                               
+      await db.collection('payouts').insertOne({
+        sourceChain: targetChain,                                                  
+        destinationAddress: userId,                                                
+        amount: totalPayout,                                                       
+        isSovereignAsset: true,                                                    
+        status: 'PENDING',                                                                 
+        gameSource: 'SLOTS',                                                                                                                                                  
+        wagerTxHash: txHash,                                                       
+        createdAt: new Date()                                                      
+      });            
       console.log(`🎰 SLOT WIN QUEUED: ${totalPayout} SGC for ${userId} (${targetChain})`);
     } else {
       console.log(`🎰 SLOT LOSS CONSUMED: ${txHash}`);
     }
+
 
     return res.json({ success: true, reels: finalReels, outcome: outcomeType, payout: totalPayout, message });
   } catch (err) {

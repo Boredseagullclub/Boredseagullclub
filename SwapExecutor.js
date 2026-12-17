@@ -1,6 +1,6 @@
 const { ethers } = require('ethers');
 const { Client, Wallet, xrpToDrops } = require('xrpl');
-const StellarSdk = require('stellar-sdk');
+const StellarSdk = require('@stellar/stellar-sdk');
 const { Client: HederaClient, TransferTransaction, Hbar } = require('@hashgraph/sdk');
 const logger = require('../utils/logger');
 const Withdrawal = require('../models/Withdrawal');
@@ -68,10 +68,10 @@ async function sendXrplPayout(w) {
 
 // ─────────────────── STELLAR PAYOUT ───────────────────
 async function sendStellarPayout(w) {
-  const server = new StellarSdk.Server(process.env.STELLAR_HORIZON_URL);
+  const server = new StellarSdk.Horizon.Server(process.env.STELLAR_HORIZON_URL);
   const sourceKeys = StellarSdk.Keypair.fromSecret(process.env.STELLAR_HOT_WALLET_SECRET);
   
-  const account = await server.loadAccount(sourceKeys.publicKey());
+  const account = await server.loadAccount(process.env.STELLAR_DEPOSIT_ADDRESS || "GD2VMYH62JD2ZGTMMWFCU5YNMASC5NWZ5FM5WN2GWLYAACYXP6BKG44I");
   const transaction = new StellarSdk.TransactionBuilder(account, { fee: StellarSdk.BASE_FEE })
     .addOperation(StellarSdk.Operation.payment({
       destination: w.toAddress,

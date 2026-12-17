@@ -1,4 +1,3 @@
-//A /root/Boredseagullclub/backend/services/RichlistSorter.js
 const mongoose = require('mongoose');
                                                                    /**
  * Safely fetches the active SeagullNet database instance
@@ -39,16 +38,16 @@ async function calculateGlobalRank(chain, ticker, userBalance) {       if (!user
         // 🎯 FIX: Convert string balance to double to accurately calculate how many wallets have more
         const whalesAhead = await db.collection(collectionName).countDocuments({
             $expr: { $gt: [{ $toDouble: "$balance" }, currentNum] }
-        });                                                        
+        });
         return `#${whalesAhead + 1}`;                                  } catch (err) {
         console.warn(`⚠️ Ranking calculation bypassed for ${ticker}: ${err.message}`);
         return "N/A";                                                  }
-}                                                                  
+}
 /**
  * Builds the top balance array records for leaderboards            */
 async function getTopBalances(chain, ticker, limit = 10) {             try {
         const db = getDb();                                                const collectionName = getCollectionName(chain, ticker);
-        if (!collectionName) return [];                            
+        if (!collectionName) return [];
         // 🎯 FIX: Run aggregation pipeline to convert strings to numbers before sorting by size
         return await db.collection(collectionName).aggregate([
             {

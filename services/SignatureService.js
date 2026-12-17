@@ -1,9 +1,14 @@
 // services/SignatureService.js
 const { ethers } = require('ethers');
-const rippleKeypairs = require('ripple-keypairs');
-const StellarSdk = require('stellar-sdk');
+let rippleKeypairs;
+try {
+  rippleKeypairs = require('ripple-keypairs');
+} catch (e) {
+  rippleKeypairs = null;
+}
+const StellarSdk = require('@stellar/stellar-sdk');
 const { PublicKey } = require('@hashgraph/sdk');
-const logger = require('../logger'); // assuming you have pino or similar
+const logger = require('../logger');
 
 /**
  * Build a deterministic message for swap signing
@@ -21,15 +26,10 @@ timestamp:${timestamp}`;
 
 /**
  * Verify a swap signature across multiple chains
- * @param {Object} params
- * @param {string} params.walletAddress - User's on-chain address (r..., 0x..., G..., etc.)
- * @param {string} [params.publicKey] - Hex public key — REQUIRED for XRPL
- * @param {string} params.signature - Signature provided by user
- * @returns {boolean}
  */
 async function verifySwapSignature({
   walletAddress,
-  publicKey,           // ← must be passed for XRPL
+  publicKey,
   signature,
   fromToken,
   toToken,
@@ -41,7 +41,6 @@ async function verifySwapSignature({
   if (!signature || !chain) {
     return false;
   }
-
   const message = buildSwapMessage({ walletAddress, fromToken, toToken, amount, chain, nonce, timestamp });
 
   const upperChain = chain.toUpperCase();
@@ -58,19 +57,15 @@ async function verifySwapSignature({
     }
 
     case 'XRPL': {
-      if (!publicKey) {
-        logger.warn({ event: 'xrpl_sig_verify_missing_pubkey', walletAddress });
+      if (!rippleKeypairs || !publicKey) {
+        logger.warn({ event: 'xrpl_sig_verify_unavailable_or_missing_pubkey', walletAddress });
         return false;
       }
-
       try {
         const messageHex = Buffer.from(message).toString('hex');
-
-        // ripple-keypairs expects hex public key (33 bytes → 66 hex chars)
         const isValid = rippleKeypairs.verify(messageHex, signature, publicKey);
         if (!isValid) return false;
 
-        // Extra safety: make sure this pubkey actually belongs to the claimed address
         const derivedAddress = rippleKeypairs.deriveAddress(publicKey);
         if (derivedAddress !== walletAddress) {
           logger.warn({
@@ -80,7 +75,6 @@ async function verifySwapSignature({
           });
           return false;
         }
-
         return true;
       } catch (err) {
         logger.debug({
@@ -103,8 +97,8 @@ async function verifySwapSignature({
 
     case 'HBAR': {
       try {
-        const pubKey = PublicKey.fromString(walletAddress); // Hedera uses string format
-        return pubKey.verify(Buffer.from(message), Buffer.from(signature, 'hex')); // note: Hedera sigs are usually DER or raw
+        const pubKey = PublicKey.fromString(walletAddress);
+        return pubKey.verify(Buffer.from(message), Buffer.from(signature, 'hex'));
       } catch {
         return false;
       }

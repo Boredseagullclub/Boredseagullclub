@@ -1,16 +1,16 @@
-// services/ConfirmationEngine.js
+require('dotenv').config();
 const Deposit = require('../models/Deposit');
 const User = require('../models/User');
 const mongoose = require('mongoose');
 const Decimal = require('decimal.js');
-const logger = require('../logger');
+const logger = require('../utils/logger');
 const axios = require('axios');
 
 const SLACK_WEBHOOK = process.env.SLACK_WEBHOOK_URL;
 
-// Per-chain confirmation modules (these should exist or return simple {confirmed, confirmations})
+// Per-chain confirmation modules
 const chainConfirmations = {
-  FLR: require('./ChainConfirmations/evm'),
+  FLARE: require('./ChainConfirmations/evm'),
   XDC: require('./ChainConfirmations/evm'),
   XRPL: require('./ChainConfirmations/xrpl'),
   XLM: require('./ChainConfirmations/stellar'),
@@ -39,7 +39,7 @@ async function creditUser(user, token, amount, session) {
     ? new Decimal(user.balances.get(token).toString())
     : new Decimal(0);
 
-  const delta = new Decimal(amount.toString()); // safe even if amount is Decimal128 string
+  const delta = new Decimal(amount.toString());
   const newBalance = current.plus(delta);
 
   user.balances.set(token, mongoose.Types.Decimal128.fromString(newBalance.toFixed(18)));
@@ -58,18 +58,17 @@ async function sendSlackAlert(message) {
 
 // Process single deposit safely
 async function processDeposit(dep) {
-  if (!dep || dep.status !== 'DETECTED') return 'SKIPPED';
+  if (!dep || !['DETECTED', 'AWAITING_DEPOSIT', 'PENDING'].includes(dep.status)) return 'SKIPPED';
 
   return withTransaction(async (session) => {
-    // Optimistic lock
+    // Atomic Optimistic Lock
     const locked = await Deposit.findOneAndUpdate(
-      { _id: dep._id, status: 'DETECTED' },
+      { _id: dep._id, status: { $in: ['DETECTED', 'AWAITING_DEPOSIT', 'PENDING'] } },
       { status: 'PROCESSING' },
       { session, new: true }
     );
 
     if (!locked) {
-      logger.warn({ module: 'DepositEngine', depositId: dep._id, msg: 'Already processed or locked' });
       return 'SKIPPED';
     }
 
@@ -79,18 +78,33 @@ async function processDeposit(dep) {
     const { confirmed, confirmations = 0 } = await confirmFn(dep);
 
     if (!confirmed) {
+      // Revert status to retry on next cycle
       await Deposit.updateOne(
         { _id: dep._id },
-        { $set: { confirmations } },
+        {
+          $set: {
+            status: 'AWAITING_DEPOSIT',
+            lastChecked: new Date(),
+            confirmations
+          }
+        },
         { session }
       );
       return 'SKIPPED';
     }
 
-    const user = await User.findOne({ publicAddress: dep.walletAddress }).session(session);
+    const user = await User.findOne({
+      $or: [
+        { publicAddress: dep.userId },
+        { publicAddress: dep.walletAddress },
+        { 'wallets.stellar': dep.walletAddress },
+        { 'wallets.xrpl': dep.walletAddress }
+      ]
+    }).session(session);
+
     if (!user) throw new Error('User not found for deposit');
 
-    await creditUser(user, dep.token, dep.amount, session);
+    await creditUser(user, dep.token || dep.symbol, dep.amount, session);
 
     const updated = await Deposit.findOneAndUpdate(
       { _id: dep._id, status: 'PROCESSING' },
@@ -103,22 +117,19 @@ async function processDeposit(dep) {
     logger.info({
       module: 'DepositEngine',
       depositId: dep._id,
-      token: dep.token,
+      token: dep.token || dep.symbol,
       amount: dep.amount.toString(),
       status: 'CREDITED'
     });
 
     return 'CREDITED';
   }).catch(async (err) => {
-    logger.error({
-      module: 'DepositEngine',
-      depositId: dep._id,
-      error: err.message
-    });
+    logger.error({ module: 'DepositEngine', depositId: dep._id, error: err.message });
 
     await Deposit.updateOne(
       { _id: dep._id },
-      { status: 'FAILED', error: err.message }
+ 
+     { status: 'FAILED', error: err.message }
     ).catch(() => {});
 
     await sendSlackAlert(`[DepositEngine] ❌ Deposit ${dep._id} FAILED: ${err.message}`);
@@ -126,22 +137,35 @@ async function processDeposit(dep) {
   });
 }
 
-// Main cycle — called from app.js interval
+let isRunning = false;
+
+// Main cycle — Parallelized execution for enterprise scale
 async function runConfirmationCycle() {
-  const deposits = await Deposit.find({ status: 'DETECTED' }).limit(30); // conservative batch
+  if (isRunning) return;
+  isRunning = true;
 
-  let processed = 0;
-  for (const dep of deposits) {
-    await processDeposit(dep);
-    processed++;
-  }
+  try {
+    const deposits = await Deposit.find({
+      status: { $in: ['DETECTED', 'AWAITING_DEPOSIT', 'PENDING'] }
+    }).limit(50);
 
-  if (processed > 0) {
-    logger.info({
-      module: 'DepositEngine',
-      msg: 'Processed deposits',
-      count: processed
-    });
+    if (deposits.length === 0) return;
+
+    // 🚀 Process all fetched deposits concurrently instead of sequentially
+    const results = await Promise.allSettled(deposits.map(dep => processDeposit(dep)));
+
+    const creditedCount = results.filter(r => r.status === 'fulfilled' && r.value === 'CREDITED').length;
+
+    if (creditedCount > 0) {
+      logger.info({
+        module: 'DepositEngine',
+        msg: 'Cycle complete',
+        credited: creditedCount,
+        totalEvaluated: deposits.length
+      });
+    }
+  } finally {
+    isRunning = false;
   }
 }
 

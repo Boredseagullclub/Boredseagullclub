@@ -1,5 +1,5 @@
 // middleware/validateAddress.js
-const StellarSdk = require('stellar-sdk');
+const StellarSdk = require('@stellar/stellar-sdk');
 const { ethers } = require('ethers');
 const Hedera = require('@hashgraph/sdk');
 const logger = require('../utils/logger');
